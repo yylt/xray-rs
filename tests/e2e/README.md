@@ -20,6 +20,7 @@ tests/e2e/
 ├── test_ws_trojan.go          # WebSocket+TLS+Trojan 测试
 ├── test_grpc_tls_trojan.go    # gRPC+TLS+Trojan 测试
 ├── test_core_compat.go        # Core 兼容测试及共享证书/JSON 配置生成
+├── test_http_socks_chain.go   # 全 Rust / Core HTTP → SOCKS5 → freedom 链路
 ├── test_xhttp_caddy.go        # TLS Caddy reverse_proxy XHTTP 测试
 └── configs/
     ├── ws-tls-server.yaml     # WS+TLS 服务端配置
@@ -36,7 +37,7 @@ tests/e2e/
 | **Cargo** | 确保 Rust 工具链可用（实际二进制需预先构建） |
 | `target/debug/xray-rs` 或 `target/release/xray-rs` | xray 测试所需二进制 |
 | **Caddy**（`caddy` 在 PATH） | XHTTP TLS reverse_proxy 测试必需，缺失时失败，不跳过；已验证 v2.11.9，建议使用该版本官方二进制 |
-| **网络** | WS/gRPC/Core 测试需能访问公网 baidu.com；XHTTP Caddy 测试仅访问本地 HTTP/HTTPS 源站 |
+| **网络** | WS/gRPC/Core 测试需能访问公网 baidu.com；HTTP → SOCKS5 链路需访问 example.com；XHTTP Caddy 测试仅访问本地 HTTP/HTTPS 源站 |
 
 ## 运行方式
 
@@ -49,6 +50,9 @@ make e2e
 
 # 仅运行 XHTTP Caddy 矩阵（-test 为不区分大小写的套件名子串）
 ./tests/e2e/run_xray_tests.sh -test XHTTP
+
+# 仅运行全 xray-rs HTTP → SOCKS5 → freedom 链路（无需 Xray-Core）
+./tests/e2e/run_xray_tests.sh -test 'Rust socks server'
 ```
 
 ## Xray-Core 双向兼容测试
@@ -63,7 +67,7 @@ make e2e-compat XRAY_CORE_BIN=/absolute/path/to/xray
 
 兼容矩阵为 WS / gRPC + TLS + Trojan，各自覆盖 Core client → Rust server、Rust client → Core server，
 每个组合验证 HTTP GET、HTTP CONNECT 和 SOCKS5。加上原生 WS/gRPC、XHTTP Caddy 测试及
-HTTP inbound → SOCKS5 outbound → Core SOCKS5 inbound 链路测试共 9 个套件。
+HTTP inbound → SOCKS5 outbound → Rust / Core SOCKS5 inbound → freedom 两个链路测试共 10 个套件。
 测试临时生成 localhost 证书及双方原生 JSON 配置，结束后回收进程并清理临时文件。
 Core 客户端通过 `pinnedPeerCertSha256` 校验证书；Rust 测试客户端使用 `allowInsecure`。
 兼容测试使用本机端口 14001–14003，链路测试使用 16001–16002，需保持空闲；不并行运行多个实例。
@@ -112,12 +116,13 @@ PR 的 `E2E xray-rs` check 构建固定上游 Xray-Core v26.10.21
 - 结束或失败时终止并回收所有子进程、删除临时目录；Caddy 的 XDG config/data 也隔离在该目录。端口 15001–15003 需空闲，不并行运行多个实例。
 - CI 的 E2E workflow 固定下载官方 Caddy v2.11.9，并用发行版 checksums 文件校验 SHA-512 后运行完整矩阵。较旧发行版的 Caddy/Go 可能缺少 HTTP/1 全双工支持，不建议使用；缺失 Caddy 会计为失败，不会静默跳过。
 
-### HTTP inbound → SOCKS5 outbound → Core SOCKS5 inbound（`test_http_socks_chain.go`）
+### HTTP inbound → SOCKS5 outbound → SOCKS5 inbound → freedom（`test_http_socks_chain.go`）
 
-- 链路：Rust HTTP inbound（`127.0.0.1:16002`）→ Rust SOCKS5 outbound → Xray-Core SOCKS5 inbound（`127.0.0.1:16001`）→ Core freedom 出站 → 公网。
+- 默认运行全 xray-rs 链路：Rust HTTP inbound（`127.0.0.1:16002`）→ Rust SOCKS5 outbound → Rust SOCKS5 inbound（`127.0.0.1:16001`）→ Rust freedom 出站 → 公网；无需 Xray-Core。
+- 提供 `-core` 时额外运行兼容链路：使用相同客户端，将服务端替换为 Xray-Core SOCKS5 inbound → Core freedom 出站。
 - 通过 HTTP 代理 GET `http://example.com`，校验状态码 200 且正文包含 `Example Domain`（确认响应来自目标站点而非错误页）。
 - 再通过同一代理 CONNECT `https://example.com`，校验隧道建立、状态码 200 及正文包含 `Example Domain`。
-- 仅在提供 `-core` 时运行（需要 Xray-Core 二进制）；端口 16001–16002 需空闲，不并行运行多个实例。
+- 两个套件顺序运行并复用端口 16001–16002；端口需空闲，不并行运行多个实例。
 
 ### 通用工具函数（`main.go`）
 

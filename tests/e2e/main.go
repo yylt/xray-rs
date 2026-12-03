@@ -60,6 +60,9 @@ func main() {
 
 	runTest(results, "WebSocket+TLS+Trojan", testWSTLSTrojan)
 	runTest(results, "gRPC+TLS+Trojan", testGRPCTLSTrojan)
+	runTest(results, "HTTP -> SOCKS5 chain: Rust client -> Rust socks server -> freedom", func() error {
+		return testHTTPSOCKS5Chain(binaryPath)
+	})
 	for _, upstream := range []string{"1.1", "h2c"} {
 		runTest(results, "XHTTP+TLS+Caddy: upstream="+upstream, func() error {
 			return testXHTTPCaddy(upstream)
@@ -85,7 +88,9 @@ func main() {
 				})
 			}
 		}
-		runTest(results, "HTTP -> SOCKS5 chain: Rust client -> Core socks server", testHTTPSOCKS5Chain)
+		runTest(results, "HTTP -> SOCKS5 chain: Rust client -> Core socks server", func() error {
+			return testHTTPSOCKS5Chain(coreBinary)
+		})
 	}
 
 	results.PrintSummary()

@@ -88,6 +88,33 @@ impl Drop for Server {
 }
 
 #[tokio::test]
+async fn packet_responses_use_standard_headers_only() {
+    let mut server = Server::start(8).await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let download = server.request("GET", &id, &[], None).await;
+    let ack = server.request("POST", &format!("{id}/0"), b"x", Some(1)).await;
+    let error = server.request("GET", "not-a-uuid", &[], None).await;
+    assert_eq!(download.status(), StatusCode::OK);
+    assert_eq!(ack.status(), StatusCode::OK);
+    assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+    for response in [&download, &ack, &error] {
+        let headers = response.headers();
+        assert!(!headers.contains_key("x-accel-buffering"));
+        assert!(!headers.contains_key("x-cache-status"));
+        assert_eq!(headers[header::CONTENT_TYPE], "application/octet-stream");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-cache, no-store");
+        assert!(!headers.contains_key(header::TRANSFER_ENCODING));
+    }
+    assert!(!download.headers().contains_key(header::CONTENT_LENGTH));
+    for response in [ack, error] {
+        assert_eq!(response.headers()[header::CONTENT_LENGTH], "0");
+        assert!(response.into_body().collect().await.unwrap().to_bytes().is_empty());
+    }
+    drop(download);
+    server.wait_removed(&id).await;
+}
+
+#[tokio::test]
 async fn packet_requests_validate_length_sequence_and_identity() {
     let mut server = Server::start(8).await;
     let id = uuid::Uuid::new_v4().to_string();
