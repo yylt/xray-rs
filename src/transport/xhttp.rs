@@ -228,9 +228,6 @@ impl Xhttp {
             .status(status)
             .header(header::CONTENT_TYPE, "application/octet-stream")
             .header(header::CACHE_CONTROL, "no-cache, no-store")
-            .header("X-Accel-Buffering", "no")
-            // Disable buffering for nginx/other proxies
-            .header("X-Cache-Status", "BYPASS")
             .body(body)
             .unwrap()
     }

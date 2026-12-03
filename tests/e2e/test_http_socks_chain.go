@@ -14,19 +14,19 @@ import (
 
 const exampleDomain = "example.com"
 
-// Rust HTTP inbound -> Rust SOCKS5 outbound -> Xray-Core SOCKS5 inbound -> freedom -> example.com
-func testHTTPSOCKS5Chain() error {
+// Rust HTTP inbound -> Rust SOCKS5 outbound -> Rust/Core SOCKS5 inbound -> freedom -> example.com
+func testHTTPSOCKS5Chain(serverBinary string) error {
 	dir, err := os.MkdirTemp("", "xray-http-socks-chain-")
 	if err != nil {
 		return err
 	}
 	defer os.RemoveAll(dir)
 
-	const corePort, httpPort = 16001, 16002
+	const socksPort, httpPort = 16001, 16002
 
-	coreConfig := map[string]any{
+	serverConfig := map[string]any{
 		"inbounds": []any{map[string]any{
-			"listen": "127.0.0.1", "port": corePort, "protocol": "socks", "tag": "socks-in",
+			"listen": "127.0.0.1", "port": socksPort, "protocol": "socks", "tag": "socks-in",
 			"settings": map[string]any{"udp": false},
 		}},
 		"outbounds": []any{map[string]any{"tag": "direct", "protocol": "freedom"}},
@@ -38,7 +38,7 @@ func testHTTPSOCKS5Chain() error {
 		}},
 		"outbounds": []any{map[string]any{
 			"tag": "proxy", "protocol": "socks",
-			"settings": map[string]any{"address": "127.0.0.1", "port": corePort},
+			"settings": map[string]any{"address": "127.0.0.1", "port": socksPort},
 		}},
 	}
 
@@ -47,7 +47,7 @@ func testHTTPSOCKS5Chain() error {
 		config       map[string]any
 		ports        []int
 	}{
-		{"core-socks-server", coreBinary, coreConfig, []int{corePort}},
+		{"socks-server", serverBinary, serverConfig, []int{socksPort}},
 		{"rust-http-client", binaryPath, clientConfig, []int{httpPort}},
 	} {
 		path, err := writeJSONConfig(dir, endpoint.name, endpoint.config)
