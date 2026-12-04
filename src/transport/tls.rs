@@ -90,7 +90,10 @@ fn create_crypto_provider(settings: &TlsSettings) -> Result<Option<Arc<CryptoPro
     Ok(Some(Arc::new(provider)))
 }
 
-fn create_server_config(settings: &TlsSettings) -> Result<ServerConfig> {
+fn create_server_config(
+    settings: &TlsSettings,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<ServerConfig> {
     let mut cert_resolver = common::tls::CertificateResolver::new();
     match settings.certificates.as_ref() {
         Some(cert_configs) if !cert_configs.is_empty() => {
@@ -103,18 +106,11 @@ fn create_server_config(settings: &TlsSettings) -> Result<ServerConfig> {
         }
     }
 
-    let builder = if let Some(provider) = create_crypto_provider(settings)? {
-        ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("Failed to apply tlsSettings.cipherSuites: {:?}", e),
-                )
-            })?
-    } else {
-        ServerConfig::builder()
-    };
+    let provider =
+        create_crypto_provider(settings)?.unwrap_or_else(|| ServerConfig::builder().crypto_provider().clone());
+    let builder = ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Invalid TLS configuration: {e}")))?;
 
     let mut config = builder
         .with_no_client_auth()
@@ -144,7 +140,10 @@ fn create_server_config(settings: &TlsSettings) -> Result<ServerConfig> {
     Ok(config)
 }
 
-fn create_client_config(settings: &TlsSettings) -> Result<ClientConfig> {
+fn create_client_config(
+    settings: &TlsSettings,
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<ClientConfig> {
     let mut root_cert_store = RootCertStore::empty();
     let cert_result = rustls_native_certs::load_native_certs();
 
@@ -161,18 +160,11 @@ fn create_client_config(settings: &TlsSettings) -> Result<ClientConfig> {
             .map_err(|e| Error::other(format!("Failed to add cert: {:?}", e)))?;
     }
 
-    let builder = if let Some(provider) = create_crypto_provider(settings)? {
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| {
-                Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("Failed to apply tlsSettings.cipherSuites: {:?}", e),
-                )
-            })?
-    } else {
-        ClientConfig::builder()
-    };
+    let provider =
+        create_crypto_provider(settings)?.unwrap_or_else(|| ClientConfig::builder().crypto_provider().clone());
+    let builder = ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(versions)
+        .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Invalid TLS configuration: {e}")))?;
 
     let mut config = if settings.allow_insecure.unwrap_or(false) {
         let builder = builder
@@ -199,6 +191,39 @@ fn create_client_config(settings: &TlsSettings) -> Result<ClientConfig> {
     Ok(config)
 }
 
+const QUIC_ALPN: &[u8] = b"quic/1";
+
+fn validate_quic_settings(settings: &TlsSettings) -> Result<()> {
+    if settings
+        .alpn_protocols
+        .as_ref()
+        .is_some_and(|protocols| protocols.len() != 1 || protocols[0].as_bytes() != QUIC_ALPN)
+    {
+        return Err(Error::new(
+            ErrorKind::InvalidInput,
+            "QUIC transport requires exactly quic/1 ALPN",
+        ));
+    }
+    if let Some(name) = &settings.server_name {
+        pki_types::ServerName::try_from(name.as_str()).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
+    }
+    Ok(())
+}
+
+pub(super) fn quic_client(settings: &TlsSettings) -> Result<(ClientConfig, Option<String>)> {
+    validate_quic_settings(settings)?;
+    let mut config = create_client_config(settings, &[&rustls::version::TLS13])?;
+    config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    Ok((config, settings.server_name.clone()))
+}
+
+pub(super) fn quic_server(settings: &TlsSettings) -> Result<ServerConfig> {
+    validate_quic_settings(settings)?;
+    let mut config = create_server_config(settings, &[&rustls::version::TLS13])?;
+    config.alpn_protocols = vec![QUIC_ALPN.to_vec()];
+    Ok(config)
+}
+
 pub mod client {
     use super::*;
 
@@ -208,7 +233,7 @@ pub mod client {
         server_name: Option<String>,
     }
     pub fn new(value: &TlsSettings) -> Result<Tls> {
-        let tlsconnect = create_client_config(value).map(|cfg| {
+        let tlsconnect = create_client_config(value, rustls::DEFAULT_VERSIONS).map(|cfg| {
             let arc_cfg = Arc::new(cfg);
             TlsConnector::from(arc_cfg)
         })?;
@@ -225,7 +250,7 @@ pub mod client {
         {
             return Err(Error::new(ErrorKind::InvalidInput, "HTTP/2 transport requires h2 ALPN"));
         }
-        let mut config = create_client_config(value)?;
+        let mut config = create_client_config(value, rustls::DEFAULT_VERSIONS)?;
         config.alpn_protocols = vec![b"h2".to_vec()];
         Ok(Tls {
             connector: TlsConnector::from(Arc::new(config)),
@@ -278,7 +303,7 @@ pub mod server {
         acceptor: TlsAcceptor,
     }
     pub fn new(value: &TlsSettings) -> Result<Tls> {
-        let tlsacceptor = create_server_config(value).map(|cfg| {
+        let tlsacceptor = create_server_config(value, rustls::DEFAULT_VERSIONS).map(|cfg| {
             let arc_cfg = Arc::new(cfg);
             TlsAcceptor::from(arc_cfg)
         })?;
@@ -299,6 +324,99 @@ pub mod server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quic_settings() -> TlsSettings {
+        TlsSettings {
+            server_name: Some("localhost".into()),
+            alpn_protocols: None,
+            allow_insecure: Some(true),
+            cipher_suites: None,
+            certificates: None,
+        }
+    }
+
+    #[test]
+    fn quic_settings_validate_alpn_names_and_propagate_errors() {
+        crate::common::tls::install_crypto_provider();
+        let mut settings = quic_settings();
+        let (config, name) = quic_client(&settings).unwrap();
+        assert_eq!(config.alpn_protocols, vec![b"quic/1".to_vec()]);
+        assert_eq!(name.as_deref(), Some("localhost"));
+        assert_eq!(quic_server(&settings).unwrap().alpn_protocols, config.alpn_protocols);
+        settings.alpn_protocols = Some(vec!["quic/1".into()]);
+        assert!(quic_client(&settings).is_ok());
+        assert!(quic_server(&settings).is_ok());
+        for protocols in [vec![], vec!["h3".into()], vec!["quic/1".into(), "h3".into()]] {
+            settings.alpn_protocols = Some(protocols);
+            assert_eq!(quic_client(&settings).unwrap_err().kind(), ErrorKind::InvalidInput);
+            assert_eq!(quic_server(&settings).unwrap_err().kind(), ErrorKind::InvalidInput);
+        }
+        settings.alpn_protocols = None;
+        settings.server_name = Some("invalid server name".into());
+        assert_eq!(quic_client(&settings).unwrap_err().kind(), ErrorKind::InvalidInput);
+        assert_eq!(quic_server(&settings).unwrap_err().kind(), ErrorKind::InvalidInput);
+        settings.server_name = None;
+        assert_eq!(quic_client(&settings).unwrap().1, None);
+        settings.cipher_suites = Some(vec!["not-a-cipher".into()]);
+        assert!(quic_client(&settings).is_err());
+        assert!(quic_server(&settings).is_err());
+        settings.cipher_suites = None;
+        settings.certificates = Some(vec![Certificate {
+            cert_file: "nonexistent-quic-cert.pem".into(),
+            key_file: "nonexistent-quic-key.pem".into(),
+        }]);
+        assert!(quic_server(&settings).is_err());
+    }
+
+    #[tokio::test]
+    async fn quic_uses_tls13_and_retains_verification_without_changing_tcp_versions() {
+        crate::common::tls::install_crypto_provider();
+        for (quic, insecure, tls12, succeeds) in [
+            (true, true, false, true),
+            (true, false, false, false),
+            (true, true, true, false),
+            (false, true, true, true),
+        ] {
+            let settings = TlsSettings {
+                allow_insecure: Some(insecure),
+                alpn_protocols: Some(vec!["quic/1".into()]),
+                ..quic_settings()
+            };
+            let client_config = if quic {
+                quic_client(&settings).unwrap().0
+            } else {
+                create_client_config(&settings, rustls::DEFAULT_VERSIONS).unwrap()
+            };
+            let server_config = if tls12 {
+                create_server_config(&settings, &[&rustls::version::TLS12]).unwrap()
+            } else {
+                quic_server(&settings).unwrap()
+            };
+            let connector = TlsConnector::from(Arc::new(client_config));
+            let acceptor = TlsAcceptor::from(Arc::new(server_config));
+            let (client_io, server_io) = tokio::io::duplex(16 * 1024);
+            let (connected, accepted) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    connector.connect(pki_types::ServerName::try_from("localhost").unwrap(), client_io),
+                    acceptor.accept(server_io)
+                )
+            })
+            .await
+            .expect("TLS handshake timed out");
+            if succeeds {
+                let expected = if tls12 {
+                    rustls::ProtocolVersion::TLSv1_2
+                } else {
+                    rustls::ProtocolVersion::TLSv1_3
+                };
+                assert_eq!(connected.unwrap().get_ref().1.protocol_version(), Some(expected));
+                assert_eq!(accepted.unwrap().get_ref().1.protocol_version(), Some(expected));
+            } else {
+                assert!(connected.is_err());
+                assert!(accepted.is_err());
+            }
+        }
+    }
 
     #[tokio::test]
     async fn http2_client_uses_endpoint_sni_and_requires_h2() {
@@ -352,7 +470,7 @@ mod tests {
             cipher_suites: None,
             certificates: None,
         };
-        assert!(create_server_config(&settings).is_ok());
+        assert!(create_server_config(&settings, rustls::DEFAULT_VERSIONS).is_ok());
     }
 
     #[test]
@@ -368,6 +486,6 @@ mod tests {
             cipher_suites: None,
             certificates: Some(vec![]),
         };
-        assert!(create_server_config(&settings).is_ok());
+        assert!(create_server_config(&settings, rustls::DEFAULT_VERSIONS).is_ok());
     }
 }

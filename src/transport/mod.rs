@@ -15,6 +15,8 @@ mod sockopt;
 
 pub mod balancer;
 pub mod grpc;
+pub mod kcp;
+pub mod quic;
 pub mod raw;
 pub mod tls;
 pub mod websocket;
@@ -121,6 +123,9 @@ pub struct StreamSettings {
     #[serde(rename = "grpcSettings")]
     grpc_settings: Option<grpc::GrpcSettings>,
 
+    #[serde(rename = "kcpSettings")]
+    kcp_settings: Option<kcp::KcpSettings>,
+
     #[serde(rename = "xhttpSettings")]
     xhttp_settings: Option<xhttp::XhttpSettings>,
 }
@@ -132,6 +137,8 @@ impl StreamSettings {
             Network::Grpc => "grpc",
             Network::Ws => "ws",
             Network::Xhttp => "xhttp",
+            Network::Quic => "quic",
+            Network::Kcp => "kcp",
         }
     }
 
@@ -154,6 +161,10 @@ pub enum Network {
     Ws,
     #[serde(rename = "xhttp", alias = "splithttp")]
     Xhttp,
+    #[serde(rename = "kcp")]
+    Kcp,
+    #[serde(rename = "quic")]
+    Quic,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
@@ -183,6 +194,8 @@ pub enum TrStream {
     WebSocketPlain(Box<WebSocketIo<TcpStream>>),
     Tun(Box<dyn AsyncStream>),
     Xhttp(Box<xhttp::XhttpStream>),
+    Quic(Box<quic::QuicStream>),
+    Kcp(Box<tokio::io::DuplexStream>),
 }
 
 pub struct WebSocketIo<IO> {
@@ -477,6 +490,8 @@ impl AsyncRead for TrStream {
             TrStream::WebSocketPlain(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
             TrStream::Tun(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
             TrStream::Xhttp(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+            TrStream::Quic(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
+            TrStream::Kcp(s) => std::pin::Pin::new(&mut **s).poll_read(cx, buf),
         }
     }
 }
@@ -504,6 +519,8 @@ impl AsyncWrite for TrStream {
             TrStream::WebSocketPlain(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
             TrStream::Tun(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
             TrStream::Xhttp(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+            TrStream::Quic(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
+            TrStream::Kcp(s) => std::pin::Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
 
@@ -525,6 +542,8 @@ impl AsyncWrite for TrStream {
             TrStream::WebSocketPlain(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
             TrStream::Tun(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
             TrStream::Xhttp(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+            TrStream::Quic(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
+            TrStream::Kcp(s) => std::pin::Pin::new(&mut **s).poll_flush(cx),
         }
     }
 
@@ -546,6 +565,8 @@ impl AsyncWrite for TrStream {
             TrStream::WebSocketPlain(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
             TrStream::Tun(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
             TrStream::Xhttp(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+            TrStream::Quic(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
+            TrStream::Kcp(s) => std::pin::Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
 }
@@ -556,6 +577,8 @@ pub enum Transport {
     WebSocket(websocket::WebSocket),
     Grpc(grpc::Grpc),
     Xhttp(xhttp::Xhttp),
+    Quic(quic::Quic),
+    Kcp(kcp::Kcp),
 }
 
 impl Transport {
@@ -569,6 +592,8 @@ impl Transport {
             Network::Grpc => Ok(Transport::Grpc(grpc::Grpc::new(set, server, dns)?)),
             Network::Ws => Ok(Transport::WebSocket(websocket::WebSocket::new(set, dns)?)),
             Network::Xhttp => Ok(Transport::Xhttp(xhttp::Xhttp::new(set, server, dns)?)),
+            Network::Quic => Ok(Transport::Quic(quic::Quic::new(set, server, dns)?)),
+            Network::Kcp => Ok(Transport::Kcp(kcp::Kcp::new(set, server, dns)?)),
         }
     }
 
@@ -579,6 +604,8 @@ impl Transport {
             Transport::WebSocket(ws) => ws.dns(),
             Transport::Raw(raw) => raw.dns(),
             Transport::Xhttp(xhttp) => xhttp.dns(),
+            Transport::Quic(quic) => quic.dns(),
+            Transport::Kcp(kcp) => kcp.dns(),
         }
     }
 
@@ -588,6 +615,8 @@ impl Transport {
             Transport::WebSocket(ws) => ws.listen(addr).await,
             Transport::Grpc(grpc) => grpc.listen(addr).await,
             Transport::Xhttp(xhttp) => xhttp.listen(addr).await,
+            Transport::Quic(quic) => quic.listen(addr).await,
+            Transport::Kcp(kcp) => kcp.listen(addr).await,
         }
     }
 
@@ -600,6 +629,8 @@ impl Transport {
             Transport::Raw(raw) => raw.connect(dest, proto).await,
             Transport::Grpc(grpc) => grpc.connect(dest, proto).await,
             Transport::Xhttp(xhttp) => xhttp.connect(dest, proto).await,
+            Transport::Quic(quic) => quic.connect(dest, proto).await,
+            Transport::Kcp(kcp) => kcp.connect(dest, proto).await,
             Transport::WebSocket(_) => unreachable!(),
         }?;
 
