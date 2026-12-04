@@ -20,7 +20,7 @@ log:
 # 支持 http / socks / trojan / vless / api / reverse / tun（需 tun feature）。
 # 每项公共字段：
 #   listen：必填，通常为本机 IPv4 / IPv6 地址。
-#   port：可选 u16；TCP 监听必须提供。Unix socket 监听时省略或设 null。
+#   port：可选 u16；TCP / QUIC / mKCP（后两者使用UDP）监听必须提供。Unix socket 监听时省略或设 null。
 #   tag：可选，默认 "in"；建议显式配置且唯一，用于路由和统计。
 #   protocol：选择一种协议，settings 的结构随之变化，不可混用其他协议的字段。
 #   streamSettings：可选，默认 network=tcp、security=none；传输字段见出站示例。
@@ -202,7 +202,7 @@ outbounds:
         # 默认 false；true 跳过证书校验，有中间人攻击风险，不用于生产。
         allowInsecure: false
         # ALPN 列表；服务端省略默认 [h2, http/1.1]，普通客户端默认
-        # [h3, h2, http/1.1]。列出 h3 不代表支持 QUIC 传输。
+        # [h3, h2, http/1.1]。普通 TCP TLS 列出 h3 不会启用 QUIC。
         # XHTTP 客户端固定使用 h2，显式 alpn 必须包含 h2；gRPC 应配置 h2。
         alpn: [http/1.1]
         # 可选，加密套件名称列表；省略使用当前 rustls provider 的默认集合。
@@ -212,6 +212,56 @@ outbounds:
           - TLS13_AES_128_GCM_SHA256
         # certificates 用于服务端证书，不是客户端自定义 CA / mTLS 设置。
         # certFile 的兼容别名为 certificateFile；keyFile 无别名。
+
+  # Xray-core mKCP（参考 v25.12.8），不是通用 ikcp / kcp-go。
+  # 两端 network: kcp；服务端 listen 为 IP，port 为 UDP 端口，放行 UDP。
+  # 仅 header none、无 seed；checksum/XOR 不提供认证或机密性，须由上层承担。
+  - tag: vless-kcp-out
+    protocol: vless
+    settings:
+      address: kcp.example.com
+      port: 29900
+      id: 01234567-89ab-4cde-8fab-0123456789ab
+    streamSettings:
+      network: kcp
+      security: none  # 仅支持 none；TLS 不支持，不能静默降级。
+      kcpSettings:    # 可省略，以下均为默认值；未知字段明确报错。
+        mtu: 1350    # 整数，576..1460，包含 mKCP/protection 开销。
+        tti: 50      # 整数，10..100 毫秒，发送/重传调度间隔。
+        header:
+          type: none # 只支持 none；其他头部拒绝。
+      # seed（包括空串）、uplinkCapacity/downlinkCapacity、congestion、
+      # readBufferSize/writeBufferSize 暂不支持，配置时拒绝，不会静默忽略。
+      # 固定收发窗口各64段，应用读写缓冲各128 KiB；每轮最多发16个数据包。
+      # 服务端最多128会话，单会话接收队列128包；超限丢包，由重传恢复。
+      # 每3秒保活，30秒无有效输入终止；UDP无握手，connect不证明对端可达。
+      # 仅承载TCP字节流，拒绝业务UDP/Unix socket；没有TCP式独立半关闭。
+      # shutdown按mKCP关闭整个会话；flush仅提交本地缓冲，不保证对端收妥。
+      # sockopt仅应用UDP recvBufferSize/sendBufferSize，不使用TCP专用选项。
+
+  # 自有 QUIC 字节流传输：与 Hysteria 2 / Xray-core QUIC 均不兼容。
+  # 服务端同样配置 network: quic，沿用 VLESS / Trojan 等上层认证协议。
+  # 服务端 listen 必须为 IP，port 为 UDP 端口，防火墙需允许 UDP。
+  # 服务端 tlsSettings.certificates 使用实际证书/私钥，省略则生成自签名证书。
+  - tag: vless-quic-out
+    protocol: vless
+    settings:
+      address: quic.example.com
+      port: 443
+      id: 01234567-89ab-4cde-8fab-0123456789ab
+    streamSettings:
+      network: quic
+      security: tls  # 必须为 tls，QUIC 内置 TLS 1.3，不外套 TCP TLS。
+      tlsSettings:   # 必须提供；无 quicSettings 字段。
+        # 省略时按上游域名/IP 验证；显式配置覆盖 SNI/证书验证名。
+        serverName: quic.example.com
+        allowInsecure: false  # 默认 false；自签名测试可用 true，生产禁止。
+        alpn: [quic/1]   # 省略时自动设置；显式值必须恰为此列表。
+      # 每条上层连接映射为 QUIC 双向流；按需建连、并发去重、复用连接。
+      # 连接失效后新请求可重建，已发送数据不重放。建连总超时 10 秒。
+      # 多地址均分单地址握手预算；客户端每 10 秒保活，避免空闲业务流被关闭。
+      # 仅支持字节流，不支持业务 UDP / QUIC datagram 或 Unix socket。
+      # sockopt 仅应用 recvBufferSize / sendBufferSize，不使用 TCP 专用选项。
 
   - tag: vless-grpc-out
     protocol: vless

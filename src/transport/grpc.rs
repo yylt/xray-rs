@@ -569,7 +569,13 @@ impl Grpc {
     ) -> IoResult<crate::common::BoxStream<(super::TrStream, Address), std::io::Error>> {
         let listener = super::bind_tcp_listener(*addr)?;
         log::info!("gRPC listener bound successfully to {}", addr);
+        Ok(self.incoming_tcp(listener))
+    }
 
+    fn incoming_tcp(
+        &self,
+        listener: tokio::net::TcpListener,
+    ) -> crate::common::BoxStream<(super::TrStream, Address), std::io::Error> {
         let sockopt = self.sockopt.clone();
         let tls_server = self.tls_server.clone();
         let route_config = Arc::new(self.route_config.clone());
@@ -622,7 +628,7 @@ impl Grpc {
             }
         };
 
-        Ok(Box::pin(stream))
+        Box::pin(stream)
     }
 
     #[cfg(unix)]
@@ -1236,8 +1242,7 @@ mod tests {
         let server = Grpc::new(&settings, None, dns.clone()).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        drop(listener);
-        let mut incoming = server.listen(&Address::Inet(addr)).await.unwrap();
+        let mut incoming = server.incoming_tcp(listener);
         let accept = tokio::spawn(async move { incoming.next().await.unwrap().unwrap() });
         let client = Grpc::new(&settings, Some(Address::Domain("recovery.test".into(), addr.port())), dns).unwrap();
         let dest = Address::Inet(addr);
@@ -1476,8 +1481,7 @@ mod tests {
             let server = Grpc::new(&settings, None, dns.clone()).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            drop(listener);
-            let mut incoming = server.listen(&Address::Inet(addr)).await.unwrap();
+            let mut incoming = server.incoming_tcp(listener);
             let accept = tokio::spawn(async move {
                 use tokio_stream::StreamExt;
                 incoming.next().await.unwrap().unwrap()
@@ -1602,8 +1606,7 @@ mod tests {
             let server = Grpc::new(&settings, None, dns.clone()).unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
-            drop(listener);
-            let mut incoming = server.listen(&Address::Inet(addr)).await.unwrap();
+            let mut incoming = server.incoming_tcp(listener);
             let total = 32 * 1024 * 1024;
             let sent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let progress = sent.clone();
