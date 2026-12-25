@@ -1,3 +1,4 @@
+pub mod probe;
 pub mod sink;
 pub mod source;
 
@@ -91,6 +92,17 @@ pub struct OutboundSettings {
 }
 
 impl OutboundSettings {
+    pub(crate) fn resolved_tag(&self, proxy_counter: &mut usize) -> String {
+        self.tag.clone().unwrap_or_else(|| match &self.settings {
+            Some(proxy::OutboundSettings::Freedom(_)) | None => "freedom".into(),
+            Some(proxy::OutboundSettings::Black) => "black".into(),
+            _ => {
+                *proxy_counter += 1;
+                format!("proxy-{proxy_counter}")
+            }
+        })
+    }
+
     pub fn build_sink(self, dns: Arc<DnsResolver>) -> std::io::Result<ConnectionSink> {
         let sink = match &self.settings {
             Some(proxy::OutboundSettings::Black) => ConnectionSink::Block,

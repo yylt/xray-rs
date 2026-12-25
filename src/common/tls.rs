@@ -190,16 +190,25 @@ pub fn install_crypto_provider() {
     rustls::crypto::aws_lc_rs::default_provider().install_default().ok();
 }
 
-pub fn default_tls_client_config() -> Arc<ClientConfig> {
-    install_crypto_provider();
+pub(crate) fn crypto_provider() -> Arc<CryptoProvider> {
+    if CryptoProvider::get_default().is_none() {
+        install_crypto_provider();
+    }
+    CryptoProvider::get_default()
+        .expect("No default crypto provider available")
+        .clone()
+}
 
+pub fn default_tls_client_config() -> Arc<ClientConfig> {
     let native_certs = rustls_native_certs::load_native_certs().expect("load native certs");
 
     let mut root_store = RootCertStore::empty();
     for cert in native_certs {
         root_store.add(cert).ok();
     }
-    let config = ClientConfig::builder()
+    let config = ClientConfig::builder_with_provider(crypto_provider())
+        .with_safe_default_protocol_versions()
+        .expect("invalid default TLS protocol versions")
         .with_root_certificates(root_store)
         .with_no_client_auth();
     Arc::new(config)

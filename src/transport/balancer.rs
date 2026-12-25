@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock};
 
-/// gRPC 负载均衡策略
+/// 传输层和路由组共用的负载均衡策略
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Strategy {
     /// round-robin
@@ -20,11 +20,49 @@ pub enum Strategy {
 
 impl Strategy {
     pub fn from_strategy_str(s: &str) -> Self {
+        Self::parse(s).unwrap_or_default()
+    }
+
+    pub(crate) fn parse(s: &str) -> Option<Self> {
         match s {
-            "round_robin" => Strategy::RoundRobin,
-            "least_loaded" => Strategy::LeastLoadedP2c,
-            "least_connection" => Strategy::LeastConnections,
-            _ => Strategy::LeastLoadedP2c,
+            "round_robin" => Some(Self::RoundRobin),
+            "least_loaded" => Some(Self::LeastLoadedP2c),
+            "least_connection" => Some(Self::LeastConnections),
+            _ => None,
+        }
+    }
+
+    /// Preserve the full order for round robin; unavailable candidates return None.
+    pub(crate) fn select<'a>(
+        self,
+        counter: &AtomicUsize,
+        len: usize,
+        state: impl Fn(usize) -> Option<&'a TargetState>,
+    ) -> Option<usize> {
+        if len == 0 {
+            return None;
+        }
+        let candidates = (0..len).filter_map(|i| state(i).map(|s| (i, s)));
+        match self {
+            Self::RoundRobin => {
+                let start = counter.fetch_add(1, Ordering::Relaxed) % len;
+                (start..len).chain(0..start).find(|&i| state(i).is_some())
+            }
+            Self::LeastConnections => candidates
+                .min_by_key(|(_, s)| s.inflight() + s.failure_penalty.load(Ordering::Relaxed) * 10)
+                .map(|(i, _)| i),
+            Self::LeastLoadedP2c => {
+                let candidates: Vec<_> = candidates.collect();
+                let n = candidates.len();
+                if n < 2 {
+                    return candidates.first().map(|&(i, _)| i);
+                }
+                let first = counter.fetch_add(1, Ordering::Relaxed) % n;
+                let second = (first + 1 + counter.fetch_add(1, Ordering::Relaxed) % n) % n;
+                let a = candidates[first];
+                let b = candidates[second];
+                Some(if a.1.load_score() <= b.1.load_score() { a.0 } else { b.0 })
+            }
         }
     }
 }
@@ -44,7 +82,16 @@ pub struct TargetState {
 }
 
 impl TargetState {
-    fn new() -> Self {
+    pub(crate) fn reserve(self: &Arc<Self>) -> TargetLease {
+        self.record_stream_opened();
+        TargetLease { state: self.clone() }
+    }
+
+    pub(crate) fn clear_penalty(&self) {
+        self.failure_penalty.store(0, Ordering::Relaxed);
+    }
+
+    pub(crate) fn new() -> Self {
         Self {
             inflight: AtomicUsize::new(0),
             failure_penalty: AtomicUsize::new(0),
@@ -228,11 +275,16 @@ impl<C> Balancer<C> {
     }
 
     fn select_from_pool(&self, pool: &BalancerPool<C>, excluded: &HashSet<GrpcTargetKey>) -> Option<SelectedTarget> {
-        match self.strategy {
-            Strategy::RoundRobin => self.select_round_robin(pool, excluded),
-            Strategy::LeastLoadedP2c => self.select_least_loaded_p2c(pool, excluded),
-            Strategy::LeastConnections => self.select_least_connections(pool, excluded),
-        }
+        let index = self.strategy.select(&self.counter, pool.order.len(), |i| {
+            let key = &pool.order[i];
+            let entry = pool.targets.get(key)?;
+            (!excluded.contains(key) && !entry.state.is_draining()).then_some(entry.state.as_ref())
+        })?;
+        let key = &pool.order[index];
+        Some(SelectedTarget {
+            key: key.clone(),
+            state: pool.targets[key].state.clone(),
+        })
     }
 
     async fn reserve_target(&self, excluded: &[GrpcTargetKey]) -> Option<(SelectedTarget, TargetLease)> {
@@ -241,104 +293,8 @@ impl<C> Balancer<C> {
         // No network await occurs while holding the pool lock.
         let pool = self.pool.write().await;
         let selected = self.select_from_pool(&pool, &excluded)?;
-        selected.state.record_stream_opened();
-        let lease = TargetLease {
-            state: selected.state.clone(),
-        };
+        let lease = selected.state.reserve();
         Some((selected, lease))
-    }
-
-    fn select_round_robin(&self, pool: &BalancerPool<C>, excluded: &HashSet<GrpcTargetKey>) -> Option<SelectedTarget> {
-        let len = pool.order.len();
-        if len == 0 {
-            return None;
-        }
-
-        let start = self.counter.fetch_add(1, Ordering::Relaxed);
-        for offset in 0..len {
-            let key = &pool.order[(start + offset) % len];
-            let entry = pool.targets.get(key)?;
-            if excluded.contains(key) || entry.state.is_draining() {
-                continue;
-            }
-            return Some(SelectedTarget {
-                key: key.clone(),
-                state: entry.state.clone(),
-            });
-        }
-
-        None
-    }
-
-    fn select_least_loaded_p2c(
-        &self,
-        pool: &BalancerPool<C>,
-        excluded: &HashSet<GrpcTargetKey>,
-    ) -> Option<SelectedTarget> {
-        let candidates: Vec<_> = pool
-            .order
-            .iter()
-            .filter_map(|key| {
-                let entry = pool.targets.get(key)?;
-                if excluded.contains(key) || entry.state.is_draining() {
-                    return None;
-                }
-                Some(SelectedTarget {
-                    key: key.clone(),
-                    state: entry.state.clone(),
-                })
-            })
-            .collect();
-
-        if candidates.is_empty() {
-            return None;
-        }
-
-        let len = candidates.len();
-        let pick = if len == 1 {
-            0
-        } else {
-            let first = self.counter.fetch_add(1, Ordering::Relaxed) % len;
-            let second = (first + 1 + self.counter.fetch_add(1, Ordering::Relaxed)) % len;
-            let a = &candidates[first];
-            let b = &candidates[second];
-            if a.state.load_score() <= b.state.load_score() {
-                first
-            } else {
-                second
-            }
-        };
-
-        Some(candidates[pick].clone())
-    }
-
-    fn select_least_connections(
-        &self,
-        pool: &BalancerPool<C>,
-        excluded: &HashSet<GrpcTargetKey>,
-    ) -> Option<SelectedTarget> {
-        let candidates = pool.order.iter().filter_map(|key| {
-            let entry = pool.targets.get(key)?;
-            if excluded.contains(key) || entry.state.is_draining() {
-                return None;
-            }
-            Some(SelectedTarget {
-                key: key.clone(),
-                state: entry.state.clone(),
-            })
-        });
-
-        candidates.min_by_key(|target| {
-            let inflight = target.state.inflight();
-            let failure_penalty = target.state.failure_penalty.load(Ordering::Relaxed);
-
-            // 评分策略：基础分为连接数
-            // 加上 failure_penalty 倍数的惩罚。这里以 (inflight + 1) * failure_penalty 为惩罚基数
-            // 也可以简单的返回 inflight + failure_penalty * 权重
-            // 这里我们用一种确保失败越多，排序越靠后的方法：
-            // 权重惩罚 = 失败次数 * 10 （每次失败相当于加10个连接的负载）
-            inflight + failure_penalty * 10
-        })
     }
 
     pub async fn open_with_retry<T, F, Fut>(&self, mut open: F) -> Result<(TargetLease, T)>

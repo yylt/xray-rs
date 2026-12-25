@@ -187,7 +187,7 @@ DNS 解析器在主程序中主要服务两处：
 3. 将 IP 规则装入 `IpTrieBuilder`
 4. 构造 `Router`
 5. 注入 DNS 解析器
-6. 设置 fallback tags
+6. 初始化均衡组及健康检查
 7. 添加 `inboundTag -> outboundTag` 的映射规则
 
 如果用户没有提供 `routing`，则仍会构造一个基础 `Router`，并把第一个 outbound tag 设为默认出站。
@@ -218,7 +218,7 @@ DNS 解析器在主程序中主要服务两处：
 ListenSource
   -> ProxyStream
   -> Router::route(&stream)
-  -> RoutingResult { primary_tag, fallback_tags }
+  -> Option<String> (outboundTag / balancerTag)
   -> 选择 ConnectionSink
   -> 建连或处理
   -> StreamForwarder::forward(...)
@@ -279,23 +279,17 @@ ListenSource
 
 ### 5.1 Router 的职责
 
-`src/route/router.rs` 中的 `Router` 负责把一个 `ProxyStream` 映射到一个 `RoutingResult`。
-
-`RoutingResult` 包含：
-
-- `primary_tag`
-- `fallback_tags`
-
-这说明路由器本身并不直接负责连接，只负责“决策”。连接尝试与 fallback 重试发生在 `run_proxy` 中。
+`Router::route` 返回匹配的出站或均衡组标签，未命中且没有默认标签时返回 `None`。`handle_proxy_stream` 负责选取实际出站并建连。
 
 ### 5.2 路由优先级
 
 从代码可见，优先级大致是：
 
 1. `inbound_tag` 命中规则
-2. 按 `domainStrategy` 进行域名/IP 规则匹配
-3. 默认 tag
-4. 若都没有，则返回 `None`
+2. 按配置顺序匹配目标端口，首次命中即返回
+3. 按 `domainStrategy` 进行域名/IP 规则匹配
+4. 默认 tag
+5. 若都没有，则返回 `None`
 
 ### 5.3 域名与 IP 规则索引
 
@@ -306,11 +300,9 @@ ListenSource
 
 这样做的目的，是把“配置文件中的规则列表”在启动时编译为更适合运行时查找的数据结构，而不是每次请求都顺序遍历原始文本规则。
 
-### 5.4 fallback 机制
+### 5.4 组内重试
 
-fallback 机制不是“备用默认路由”，而是“主路由标签已选定后，若连接失败时再依次尝试其他标签”。
-
-因此它属于**连接阶段的容错策略**，而不是规则匹配阶段的策略。
+固定出站失败不切换出站。均衡组只重试尚未尝试且未熔断的成员。组内无可用成员时拒绝连接，不重新匹配默认路由。
 
 ## 6. DNS 架构（主程序）
 
@@ -369,7 +361,7 @@ fallback 机制不是“备用默认路由”，而是“主路由标签已选�
 - 它先 `try_connect(dst, protocol)`
 - 只有连接成功后，才消费并转发 inbound stream
 
-这正是 fallback 能够工作的基础：如果首选代理 tag 建连失败，仍可以尝试下一条 tag，而不会过早消耗原始连接流。
+这正是组内重试能够工作的基础：如果首选代理 tag 建连失败，仍可以尝试下一条 tag，而不会过早消耗原始连接流。
 
 ## 8. 传输层架构
 

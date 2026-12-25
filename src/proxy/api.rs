@@ -12,11 +12,11 @@ use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use crate::app::probe::{probe_outbound_latency, ProbeTarget};
 use crate::app::{self, ConnectionSink};
 use crate::common::stats::SharedStats;
-use crate::common::{Address, BoxStream, Protocol};
+use crate::common::BoxStream;
 use crate::route::{DnsResolver, RoutingSettings, SharedRouter};
 
 mod metrics;
@@ -48,6 +48,7 @@ impl Default for InSetting {
 #[derive(Debug, Clone)]
 pub struct ManagementState {
     config_path: PathBuf,
+    pending_restart: Arc<tokio::sync::Mutex<bool>>,
     token: Arc<tokio::sync::RwLock<Option<String>>>,
     restart: tokio::sync::watch::Sender<bool>,
     dns: Arc<DnsResolver>,
@@ -62,6 +63,7 @@ impl ManagementState {
     ) -> Self {
         Self {
             config_path,
+            pending_restart: Arc::new(tokio::sync::Mutex::new(false)),
             token: Arc::new(tokio::sync::RwLock::new(token)),
             restart,
             dns,
@@ -231,6 +233,8 @@ async fn handle_request(
                 Ok(v) => v,
                 Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, e)),
             };
+            // Serialize config writes: the file may already reference sinks not yet running.
+            let mut pending_restart = management.pending_restart.lock().await;
             let current = match std::fs::read(&management.config_path) {
                 Ok(v) => v,
                 Err(e) => return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -292,37 +296,42 @@ async fn handle_request(
             let current_value =
                 parse_config(&management.config_path, std::str::from_utf8(&current).unwrap_or("")).unwrap_or_default();
             let routing_changed = current_value.get("routing") != candidate.get("routing");
-            let full_restart = current_value.get("inbounds") != candidate.get("inbounds")
+            let full_restart = *pending_restart
+                || current_value.get("inbounds") != candidate.get("inbounds")
                 || current_value.get("outbounds") != candidate.get("outbounds");
-            if routing_changed {
-                if let Some(routing) = parsed.routing.as_ref() {
-                    let next = match routing.build_router(management.dns.clone()) {
-                        Ok(v) => v,
-                        Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, e)),
-                    };
-                    if let Some(tag) = parsed
-                        .outbounds
-                        .as_ref()
-                        .and_then(|o| o.first())
-                        .and_then(|o| o.tag.clone())
-                    {
-                        next.set_default(tag).await;
-                    }
-                    *router.write().await = next;
-                }
-            }
-            if let Err(e) = atomic_write(&management.config_path, &serialized) {
-                if routing_changed {
-                    if let Some(old_routing) = current_value
-                        .get("routing")
-                        .and_then(|v| serde_json::from_value::<RoutingSettings>(v.clone()).ok())
-                    {
-                        if let Ok(previous) = old_routing.build_router(management.dns.clone()) {
-                            *router.write().await = previous;
+            let next = if routing_changed || full_restart {
+                let next = match &parsed.routing {
+                    Some(routing) => {
+                        if !full_restart {
+                            if let Err(error) = routing.validate_live_groups(&sinks) {
+                                return Ok(error_response(StatusCode::BAD_REQUEST, error));
+                            }
                         }
+                        routing
+                            .validate_outbounds(parsed.outbounds.as_deref().unwrap_or_default())
+                            .and_then(|()| routing.build_router(management.dns.clone()))
                     }
+                    None => Ok(crate::route::Router::new()),
+                };
+                let next = match next {
+                    Ok(next) => next,
+                    Err(e) => return Ok(error_response(StatusCode::BAD_REQUEST, e)),
+                };
+                if let Some(first) = parsed.outbounds.iter().flatten().next() {
+                    next.set_default(first.resolved_tag(&mut 0)).await;
                 }
+                Some(next)
+            } else {
+                None
+            };
+            if let Err(e) = atomic_write(&management.config_path, &serialized) {
                 return Ok(error_response(StatusCode::INTERNAL_SERVER_ERROR, e));
+            }
+            *pending_restart = full_restart;
+            if let Some(mut next) = next.filter(|_| !full_restart) {
+                let mut current = router.write().await;
+                next.start_checks(&sinks);
+                *current = Arc::new(next);
             }
             Ok(json_response(
                 StatusCode::OK,
@@ -551,72 +560,20 @@ async fn handle_get_check(
             ))
         }
     };
-    let target = match parse_url_to_address(target_url) {
-        Some(v) => v,
-        None => {
+    let target = match ProbeTarget::parse(target_url) {
+        Ok(v) => v,
+        Err(_) => {
             return Ok(json_response(
                 StatusCode::BAD_REQUEST,
                 json!({"error":format!("invalid target URL: {}",target_url)}),
             ))
         }
     };
-    match probe_outbound_latency(sink, &target).await {
+    match probe_outbound_latency(sink, &target, std::time::Duration::from_secs(5)).await {
         Ok(ms) => Ok(json_response(
             StatusCode::OK,
             json!({"ob":ob,"target":target_url,"latency_ms":ms}),
         )),
         Err(e) => Ok(error_response(StatusCode::BAD_GATEWAY, e)),
     }
-}
-fn parse_url_to_address(value: &str) -> Option<Address> {
-    if value.starts_with("http://") || value.starts_with("https://") {
-        let url = url::Url::parse(value).ok()?;
-        Address::try_from((url.host_str()?, Some(url.port_or_known_default()?))).ok()
-    } else {
-        let (host, port) = value.rsplit_once(':')?;
-        Address::try_from((host, Some(port.parse().ok()?))).ok()
-    }
-}
-async fn probe_outbound_latency(sink: &ConnectionSink, target: &Address) -> io::Result<u64> {
-    let start = Instant::now();
-    match sink {
-        ConnectionSink::Proxy(proxy) => {
-            let mut stream = proxy
-                .try_connect(target, Protocol::Tcp)
-                .await
-                .map_err(io::Error::other)?;
-            let host = target.to_string();
-            stream
-                .write_all(
-                    format!("HEAD /generate_204 HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n", host).as_bytes(),
-                )
-                .await?;
-            let mut buf = [0u8; 1];
-            let _ = stream.read(&mut buf).await;
-        }
-        ConnectionSink::Direct(direct) => {
-            let resolved = match target {
-                Address::Domain(domain, port) => {
-                    let ip = direct
-                        .dns
-                        .resolve(domain)
-                        .await
-                        .map_err(io::Error::other)?
-                        .first()
-                        .copied()
-                        .ok_or_else(|| io::Error::other("no address"))?;
-                    Address::Inet(SocketAddr::new(ip, *port))
-                }
-                _ => target.clone(),
-            };
-            let _ = direct
-                .transport
-                .connect(&resolved, Protocol::Tcp, None)
-                .await
-                .map_err(io::Error::other)?;
-        }
-        ConnectionSink::Block => return Err(io::Error::other("blackhole outbound cannot probe")),
-        ConnectionSink::Daemon(_) => return Err(io::Error::other("daemon outbound not supported for probing")),
-    }
-    Ok(start.elapsed().as_millis() as u64)
 }

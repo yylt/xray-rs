@@ -115,7 +115,7 @@ Internally, the `run` command works in this order:
 5. Build and start all inbounds and turn each into a `ConnectionSource`
 6. Accept incoming connections and wrap them as `ProxyStream`
 7. Use the router to select the outbound tag
-8. If the selected outbound is proxy-based, attempt connection and retry fallback tags on failure
+8. Connect to the selected outbound; only a balancer can retry other members on connection failure
 9. Start bidirectional forwarding
 
 Relevant source locations:
@@ -275,11 +275,7 @@ Routing config is defined in `src/route/mod.rs` and looks roughly like this:
       "inboundTag": "socks-in",
       "outboundTag": "direct"
     }
-  ],
-  "fallback": {
-    "tags": ["direct"]
-  },
-  "forwardIdleTimeout": 3600
+  ]
 }
 ```
 
@@ -306,11 +302,12 @@ Each rule may contain:
 - `domain` / `domains`
 - `ip` / `ips`
 - `inboundTag`
-- `outboundTag`
+- `port`: a standalone destination port condition. Use an integer, a decimal string, or a comma-separated list with inclusive ranges, e.g. `"80,443,8000-9000"`. Ports must be in 1–65535.
+- exactly one of `outboundTag` and `balancerTag`
 
 Notes:
 
-- if a rule has none of `domain`, `ip`, or `inboundTag`, the current implementation ignores it and logs a warning
+- Priority is `inboundTag` → `port` → domain/IP → default. The first matching port rule wins. Rules without conditions are ignored with a warning.
 - both `domain` and `ip` support a `file:` prefix to load entries from files
 
 Example:
@@ -335,15 +332,11 @@ Example:
 }
 ```
 
-### 6.3 fallback
+### 6.3 Balancer groups and retries
 
-`fallback.tags` allows retrying alternate tags when the primary outbound connection fails.
+Remove `routing.fallbackTags` before upgrading, even if it is empty. A fixed outbound never switches to another outbound. To retry across proxies, use `balancerTag` to reference a group in `routing.balancers`. Each available member is tried at most once. If all fail or all circuits are open, the connection is rejected. There are no retries after forwarding starts.
 
-In `src/command/run.rs`, connection handling does this:
-
-1. try `primary_tag`
-2. then try each `fallback_tag` in order
-3. once a proxy outbound connects successfully, start forwarding
+By default, `adaptive` probes every 60 seconds. Five consecutive probe failures or five consecutive connection failures open the circuit; three consecutive successful probes restore the member.
 
 ## 7. dns
 
@@ -475,10 +468,7 @@ This means protocol logic can be combined with different transport layers such a
         "ip": ["10.0.0.0/8"],
         "outboundTag": "block"
       }
-    ],
-    "fallback": {
-      "tags": ["direct"]
-    }
+    ]
   }
 }
 ```
@@ -507,7 +497,7 @@ Suggestions:
 - start with a minimal config to validate the main path
 - if routing does not match, verify that `tag` and `inboundTag` align
 - if domain routing behaves unexpectedly, check `domainStrategy`
-- if proxy outbound connections fail, check whether `fallback.tags` is configured
+- if proxy outbound connections fail, check group members and probe target reachability
 
 ## 11. `rsdns`
 
