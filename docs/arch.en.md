@@ -187,7 +187,7 @@ If a sink is in daemon mode, `run_proxy` spawns a long-lived background task for
 3. load IP rules into `IpTrieBuilder`
 4. construct a `Router`
 5. inject the DNS resolver
-6. set fallback tags
+6. initialize balancer groups and health checks
 7. add `inboundTag -> outboundTag` mapping rules
 
 If the user does not provide `routing`, the program still constructs a basic `Router` and sets the first outbound tag as the default route.
@@ -218,7 +218,7 @@ When an inbound connection arrives, the main path is:
 ListenSource
   -> ProxyStream
   -> Router::route(&stream)
-  -> RoutingResult { primary_tag, fallback_tags }
+  -> Option<String> (outboundTag / balancerTag)
   -> choose ConnectionSink
   -> connect or handle
   -> StreamForwarder::forward(...)
@@ -279,23 +279,17 @@ This allows the router to make decisions based only on metadata without understa
 
 ### 5.1 Responsibility of `Router`
 
-The `Router` in `src/route/router.rs` maps a `ProxyStream` to a `RoutingResult`.
-
-`RoutingResult` contains:
-
-- `primary_tag`
-- `fallback_tags`
-
-So the router itself does not perform connections. It only makes the decision. Connection attempts and fallback retries are handled in `run_proxy`.
+`Router::route` returns an outbound or balancer tag, or `None` if no rule or default applies. `handle_proxy_stream` selects the actual outbound and connects.
 
 ### 5.2 Routing priority
 
 From the code, the effective priority is roughly:
 
 1. `inbound_tag` rule match
-2. domain/IP rule matching according to `domainStrategy`
-3. default tag
-4. if none exists, return `None`
+2. first matching destination port rule in configuration order
+3. domain/IP rule matching according to `domainStrategy`
+4. default tag
+5. if none exists, return `None`
 
 ### 5.3 Domain and IP rule indexes
 
@@ -306,11 +300,9 @@ In `src/route/mod.rs`:
 
 The purpose is to transform config-time rule lists into data structures that are more efficient for runtime lookup, instead of re-scanning raw text rules on every request.
 
-### 5.4 Fallback mechanism
+### 5.4 Group retries
 
-Fallback is not a “backup default route”. It is a “retry alternate tags after the selected primary tag fails to connect”.
-
-So it belongs to the **connection-stage fault-tolerance strategy**, not the rule-matching stage.
+A fixed outbound never switches to another outbound. A group retries only untried members with closed circuits. If no member is available, the connection is rejected rather than rerouted to the default.
 
 ## 6. DNS architecture for the main program
 
@@ -369,7 +361,7 @@ An important detail:
 - it first calls `try_connect(dst, protocol)`
 - only after the connection succeeds does it consume and forward the inbound stream
 
-That is the foundation that makes fallback practical: if the preferred proxy tag fails to connect, another tag can still be tried without consuming the original inbound stream too early.
+That makes retries within a group possible: if the preferred proxy tag fails to connect, another tag can still be tried without consuming the original inbound stream too early.
 
 ## 8. Transport architecture
 

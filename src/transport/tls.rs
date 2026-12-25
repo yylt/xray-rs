@@ -79,15 +79,12 @@ fn resolve_cipher_suites(provider: &CryptoProvider, configured_suites: &[String]
         .collect()
 }
 
-fn create_crypto_provider(settings: &TlsSettings) -> Result<Option<Arc<CryptoProvider>>> {
-    let Some(configured_suites) = settings.cipher_suites.as_ref() else {
-        return Ok(None);
-    };
-
-    let mut provider = ClientConfig::builder().crypto_provider().as_ref().clone();
-    provider.cipher_suites = resolve_cipher_suites(&provider, configured_suites)?;
-
-    Ok(Some(Arc::new(provider)))
+fn create_crypto_provider(settings: &TlsSettings) -> Result<Arc<CryptoProvider>> {
+    let mut provider = common::tls::crypto_provider();
+    if let Some(configured_suites) = &settings.cipher_suites {
+        Arc::make_mut(&mut provider).cipher_suites = resolve_cipher_suites(&provider, configured_suites)?;
+    }
+    Ok(provider)
 }
 
 fn create_server_config(
@@ -106,9 +103,7 @@ fn create_server_config(
         }
     }
 
-    let provider =
-        create_crypto_provider(settings)?.unwrap_or_else(|| ServerConfig::builder().crypto_provider().clone());
-    let builder = ServerConfig::builder_with_provider(provider)
+    let builder = ServerConfig::builder_with_provider(create_crypto_provider(settings)?)
         .with_protocol_versions(versions)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Invalid TLS configuration: {e}")))?;
 
@@ -160,9 +155,7 @@ fn create_client_config(
             .map_err(|e| Error::other(format!("Failed to add cert: {:?}", e)))?;
     }
 
-    let provider =
-        create_crypto_provider(settings)?.unwrap_or_else(|| ClientConfig::builder().crypto_provider().clone());
-    let builder = ClientConfig::builder_with_provider(provider)
+    let builder = ClientConfig::builder_with_provider(create_crypto_provider(settings)?)
         .with_protocol_versions(versions)
         .map_err(|e| Error::new(ErrorKind::InvalidInput, format!("Invalid TLS configuration: {e}")))?;
 

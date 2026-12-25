@@ -168,7 +168,11 @@ impl History {
                 Point {
                     timestamp_ms: chunk.last().unwrap().timestamp_ms,
                     series,
-                    memory_bytes: (memory_weight > 0.0).then(|| memory_total / memory_weight),
+                    memory_bytes: if memory_weight > 0.0 {
+                        Some(memory_total / memory_weight)
+                    } else {
+                        None
+                    },
                     memory_peak_bytes: memory_peak,
                 }
             })

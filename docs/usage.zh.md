@@ -109,7 +109,7 @@ HTTP 的预读或改写数据会先按序发送，再允许 BPF 接管。
 5. 构建并启动所有 inbounds，对每个 inbound 生成一个 `ConnectionSource`
 6. 接收连接，生成 `ProxyStream`
 7. 使用路由器选出目标 outbound tag
-8. 若目标是代理型出站，尝试连接；若失败则尝试 fallback tags
+8. 尝试连接选定出站，只有均衡组可以在建连失败后尝试其他成员
 9. 建立双向转发
 
 对应源码主要位于：
@@ -269,11 +269,7 @@ DNS 统一使用系统解析器，无应用内 DNS 缓存。顶层 `dns`（含 h
       "inboundTag": "socks-in",
       "outboundTag": "direct"
     }
-  ],
-  "fallback": {
-    "tags": ["direct"]
-  },
-  "forwardIdleTimeout": 3600
+  ]
 }
 ```
 
@@ -300,11 +296,12 @@ DNS 统一使用系统解析器，无应用内 DNS 缓存。顶层 `dns`（含 h
 - `domain` / `domains`
 - `ip` / `ips`
 - `inboundTag`
-- `outboundTag`
+- `port`：独立匹配目标端口，不能和其他匹配条件写在同一条规则中。支持整数 `22`、字符串 `"443"`、列表及闭区间 `"80,443,8000-9000"`，端口范围为 1–65535。
+- `outboundTag` 或 `balancerTag`，二选一
 
 注意：
 
-- 若规则没有 `domain`、`ip`、`inboundTag` 任一条件，当前实现会忽略该规则并记录警告
+- 匹配优先级为 `inboundTag` → `port` → 域名/IP → 默认出站。端口规则重叠时取第一条；没有匹配条件的规则会被忽略并记录警告。
 - `domain` 与 `ip` 均支持 `file:` 前缀，表示从文件读取规则列表
 
 例如：
@@ -329,15 +326,11 @@ DNS 统一使用系统解析器，无应用内 DNS 缓存。顶层 `dns`（含 h
 }
 ```
 
-### 6.3 fallback
+### 6.3 均衡组与重试
 
-`fallback.tags` 允许在主出站连接失败时按顺序尝试备用 tag。
+升级时删除 `routing.fallbackTags`，即使为空数组也会报错。固定出站失败不切换到其他出站。若需在多个代理间重试，请用 `balancerTag` 引用 `routing.balancers` 中的组。每个可用成员最多尝试一次，全部失败或全熔断则拒绝连接。已开始转发的连接不重试。
 
-在 `src/command/run.rs` 中，连接过程会：
-
-1. 先尝试 `primary_tag`
-2. 再依次尝试 `fallback_tags`
-3. 一旦某个代理出站成功建立连接，就进入转发
+`adaptive` 默认每 60 秒探测一次。探测和业务建连分别计数，任一连续失败 5 次熔断，连续探测成功 3 次恢复。
 
 ## 7. dns
 
@@ -469,10 +462,7 @@ DNS 统一使用系统解析器，无应用内 DNS 缓存。顶层 `dns`（含 h
         "ip": ["10.0.0.0/8"],
         "outboundTag": "block"
       }
-    ],
-    "fallback": {
-      "tags": ["direct"]
-    }
+    ]
   }
 }
 ```
@@ -501,7 +491,7 @@ DNS 统一使用系统解析器，无应用内 DNS 缓存。顶层 `dns`（含 h
 - 先用最小配置验证主流程
 - 若路由未命中，检查 `tag` 与 `inboundTag` 是否一致
 - 若域名路由不符合预期，检查 `domainStrategy`
-- 若代理出站连接失败，检查是否配置了 `fallback.tags`
+- 若代理出站连接失败，检查均衡组成员及其探测目标是否可达
 
 ## 11. rsdns
 

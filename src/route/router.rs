@@ -8,28 +8,6 @@ use crate::common::{domain_trie, ip_trie, Address};
 use crate::proxy::ProxyStream;
 use crate::route::{DnsResolver, Strategy};
 
-#[derive(Debug, Clone, PartialEq)]
-pub struct RoutingResult {
-    pub primary_tag: String,
-    pub fallback_tags: Vec<String>,
-}
-
-impl RoutingResult {
-    pub fn new(primary_tag: impl Into<String>) -> Self {
-        Self {
-            primary_tag: primary_tag.into(),
-            fallback_tags: Vec::new(),
-        }
-    }
-
-    pub fn with_fallbacks(primary_tag: impl Into<String>, fallback_tags: Vec<String>) -> Self {
-        Self {
-            primary_tag: primary_tag.into(),
-            fallback_tags,
-        }
-    }
-}
-
 /// Router inner state that can be dynamically modified
 #[derive(Debug)]
 struct RouterState {
@@ -48,13 +26,16 @@ pub struct Router {
     domain_trie: domain_trie::DomainSuffixTrie,
     ip_trie: ip_trie::IpTrie,
     inbound_rules: HashMap<String, String, RandomState>,
+    pub(super) port_rules: Vec<(Vec<std::ops::RangeInclusive<u16>>, String)>,
     state: RwLock<RouterState>,
     dns: Option<Arc<DnsResolver>>,
-    fallback_tags: Vec<String>,
+    pub(crate) groups: HashMap<String, Arc<super::balance::Group>>,
+    pub(super) checks: Vec<super::health::Check>,
+    pub(super) tasks: tokio::task::JoinSet<()>,
 }
 
 /// Thread-safe shared Router
-pub type SharedRouter = Arc<RwLock<Router>>;
+pub type SharedRouter = Arc<RwLock<Arc<Router>>>;
 
 impl Default for Router {
     fn default() -> Self {
@@ -81,9 +62,12 @@ impl Router {
             domain_trie,
             ip_trie,
             inbound_rules: HashMap::with_hasher(RandomState::new()),
+            port_rules: Vec::new(),
             state: RwLock::new(RouterState::new()),
             dns: None,
-            fallback_tags: Vec::new(),
+            groups: HashMap::new(),
+            checks: Vec::new(),
+            tasks: tokio::task::JoinSet::new(),
         }
     }
 
@@ -109,14 +93,10 @@ impl Router {
             .insert(inbound_tag.to_string(), outbound_tag.to_string());
     }
 
-    pub fn set_fallback(&mut self, tags: Vec<String>) {
-        self.fallback_tags = tags;
-    }
-
-    /// 核心路由：给定 ProxyStream，返回应使用的 outbound tag
+    /// 核心路由：给定 ProxyStream，返回出站或均衡组 tag
     ///
-    /// 优先级：inbound_tag > domain_strategy rules > default
-    pub async fn route(&self, stream: &ProxyStream) -> Option<RoutingResult> {
+    /// 优先级：inbound_tag > 目标端口 > domain_strategy rules > default
+    pub async fn route(&self, stream: &ProxyStream) -> Option<String> {
         log::debug!(
             target: "route::router",
             "route start: strategy={:?}, inbound_tag={:?}, dst={:?}",
@@ -133,7 +113,15 @@ impl Router {
                     stream.metadata.inbound_tag,
                     tag,
                 );
-                return Some(self.resolve_tag(tag));
+                return Some(tag.to_owned());
+            }
+        }
+
+        let port = stream.metadata.dst.port();
+        for (ranges, tag) in &self.port_rules {
+            if ranges.iter().any(|range| range.contains(&port)) {
+                log::debug!(target: "route::router", "route matched port={port}, tag={tag}");
+                return Some(tag.clone());
             }
         }
 
@@ -147,7 +135,7 @@ impl Router {
                             domain,
                             tag,
                         );
-                        return Some(self.resolve_tag(tag));
+                        return Some(tag.to_owned());
                     }
                     log::debug!(
                         target: "route::router",
@@ -163,7 +151,7 @@ impl Router {
                             s.ip(),
                             tag,
                         );
-                        return Some(self.resolve_tag(tag));
+                        return Some(tag.to_owned());
                     }
                 }
             }
@@ -176,7 +164,7 @@ impl Router {
                             domain,
                             tag,
                         );
-                        return Some(self.resolve_tag(tag));
+                        return Some(tag.to_owned());
                     }
                     log::debug!(
                         target: "route::router",
@@ -193,7 +181,7 @@ impl Router {
                                         ip,
                                         tag,
                                     );
-                                    return Some(self.resolve_tag(tag));
+                                    return Some(tag.to_owned());
                                 }
                             }
                         }
@@ -207,7 +195,7 @@ impl Router {
                             s.ip(),
                             tag,
                         );
-                        return Some(self.resolve_tag(tag));
+                        return Some(tag.to_owned());
                     }
                 }
             }
@@ -232,7 +220,7 @@ impl Router {
                             domain,
                             tag,
                         );
-                        return Some(self.resolve_tag(tag));
+                        return Some(tag.to_owned());
                     }
                 }
 
@@ -244,7 +232,7 @@ impl Router {
                             ip,
                             tag,
                         );
-                        return Some(self.resolve_tag(tag));
+                        return Some(tag.to_owned());
                     }
                 }
             }
@@ -256,31 +244,9 @@ impl Router {
                 "route fallback to default tag={:?}",
                 tag,
             );
-            return Some(self.resolve_tag(&tag));
+            return Some(tag);
         }
         log::debug!(target: "route::router", "route no match and no default");
         None
-    }
-
-    fn resolve_tag(&self, tag: &str) -> RoutingResult {
-        if !self.fallback_tags.is_empty() {
-            return RoutingResult::with_fallbacks(tag, self.fallback_tags.clone());
-        }
-        RoutingResult::new(tag)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn test_routing_result_creation() {
-        let result = RoutingResult::new("proxy");
-        assert_eq!(result.primary_tag, "proxy");
-        assert_eq!(result.fallback_tags, Vec::<String>::new());
-
-        let result_with_fallbacks = RoutingResult::with_fallbacks("proxy", vec!["direct".to_string()]);
-        assert_eq!(result_with_fallbacks.primary_tag, "proxy");
-        assert_eq!(result_with_fallbacks.fallback_tags, vec!["direct".to_string()]);
     }
 }

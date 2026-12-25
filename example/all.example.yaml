@@ -97,6 +97,8 @@ inbounds:
     protocol: api
     settings:
       # API settings 拒绝未知字段。
+      # /api/v1/check 与自适应均衡共用探测逻辑，手动测速不修改组状态。
+      # target 为 host:port 时只测 TCP；HTTP(S) 使用 HEAD，整体超时 5s。
       # 指标历史保留时长，默认 24h；支持正整数加 s / m / h / d，范围 1s..3d。
       retention: 24h
       # Bearer token；默认 null / 空串时不认证。涉及管理能力，务必限制访问。
@@ -340,7 +342,7 @@ outbounds:
           port: 443
 
   # reverse 出站：内网客户端主动连接 reverse 服务端，独立守护任务；
-  # 不注册为普通路由可选 sink，不能在 outboundTag / fallbackTags 中引用。
+  # 不注册为普通路由可选 sink，不能在 outboundTag 或均衡组中引用。
   # - tag: reverse-out
   #   protocol: reverse
   #   settings:
@@ -363,18 +365,46 @@ outbounds:
 # 优先级：inboundTag > 域名/IP 策略 > 第一个出站；域名采用最长后缀，IP 采用最长前缀。
 # 同条规则同时填写 inboundTag / domain / ip 会分别生效，不表示同时满足。
 routing:
+  # routing 顶层拒绝未知字段。固定出站失败直接返回错误；仅在均衡组内重试。
   # routing 存在时此字段必填（枚举自身的 Default 不代表 serde 可省略）。
   # AsIs：不为路由主动解析域名，按原始域名/IP 匹配。
   # IPIfNonMatch：域名未命中后解析 DNS，再对首个解析 IP 匹配。
   # IPOnDemand：先解析域名，但仍先匹配域名规则，再匹配首个解析 IP。
   domainStrategy: AsIs
+  # 可选，默认 []。组名唯一，不能与出站同名；多条规则可共享同一组的状态。
+  # balancers:
+  #   - tag: proxy-auto
+  #     outboundTags: [socks-out, trojan-ws-out]  # 非空、不重复，仅 SOCKS/Trojan/VLESS 代理出站。
+  #     # 可选：least_connection（默认）、round_robin、least_loaded（P2C）、adaptive。
+  #     loadBalancer: adaptive
+  #     # 仅 adaptive 支持；整段可省略，以下均为默认值。时长为整数加 ms / s / m。
+  #     # 即使没有业务也会经每个成员定期发 HEAD；可换成自有 HTTP(S) 地址，不支持凭据。
+  #     # HTTPS 校验证书。收到完整有效响应头即成功，不检查状态码，不跟随重定向。
+  #     healthCheck:
+  #       url: https://www.gstatic.com/generate_204
+  #       interval: 60s       # 正数；加载后立即首次探测，同一成员不重叠。
+  #       timeout: 5s         # 正数；含建连、TLS、接收响应头。
+  #       failureThreshold: 5 # 正整数；探测或业务建连连续失败达到阈值即熔断，分别计数。
+  #       recoveryThreshold: 3 # 正整数；连续探测成功后恢复分配新连接。
+  #       tolerance: 50ms     # 非负；平滑延迟在最低值 + 容差内按最少连接选择。
+  # 冷启动没有样本时按最少连接选择。仅影响新连接，不测速、不迁移已有连接。
   # 可选，默认无规则；没有任何条件的规则会被忽略，不是兜底规则。
   rules:
+    # 每条规则必须且只能配置 outboundTag 或 balancerTag。启用下例时同时启用上面的组。
+    # - inboundTag: socks-in
+    #   balancerTag: proxy-auto
+    # 优先级：inboundTag > 目标端口 > 域名/IP > 默认出站。端口重叠时按书写顺序首次命中。
+    # port 可选，不能与 inboundTag、domain 或 ip 同条配置。支持 1..65535 的整数、
+    # 十进制字符串、逗号列表及闭区间；域名和 IP 目标均适用，不触发 DNS 查询。
+    # - port: 22
+    #   outboundTag: socks-out
+    # - port: "80,443,8000-9000"
+    #   balancerTag: proxy-auto  # 需同时启用上方均衡组。
     - domain:  # 可选字符串列表，别名 domains。
         - example.org  # 裸域名后缀，包含自身及子域名；建议小写。
         # 不支持 geosite: / full: / regexp: / domain: 等 Xray-core 匹配语法。
         # - file:rules/domains.txt  # 从文件载入，每行一个后缀。
-      outboundTag: direct  # 必填，必须引用可用的普通出站 tag。
+      outboundTag: direct  # 必须引用可用的普通出站 tag。
     - ip:  # 可选字符串列表，别名 ips；支持单个 IPv4/IPv6 或 CIDR。
         - 127.0.0.0/8
         - 10.0.0.0/8
@@ -386,9 +416,5 @@ routing:
       outboundTag: block
     - inboundTag: vless-in  # 可选，单个字符串而非数组；优先于域名/IP 规则。
       outboundTag: direct
-  # 可选，默认 []；普通代理出站连接失败时依次尝试，不是负载均衡。
-  # 当前直连失败不会继续回落，blackhole 也不会回落；已开始转发后不重试。
-  # 故障回落到 direct 可能绕过代理策略，按实际需求决定是否启用。
-  fallbackTags: []
-  # fallbackTags: [socks-out, direct]
+  # 每个可用组员最多尝试一次，全部失败或全熔断时拒绝连接，不转到组外。开始转发后不重试。
 # file: 规则文件忽略空行及整行 # 注释；相对路径基于工作目录，文件必须存在。

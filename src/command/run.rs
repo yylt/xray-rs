@@ -9,7 +9,7 @@ use crate::{
     build_info,
     common::{forward::StreamForwarder, rslog, stats},
     proxy::{self},
-    route::{DnsResolver, Router, RoutingSettings},
+    route::{DnsResolver, Router, RoutingSettings, SharedRouter},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -96,11 +96,22 @@ async fn run_proxy(config: Config, config_path: String) -> io::Result<()> {
     }
 
     // Phase 3: 构建 outbound sinks
+    if let Some(settings) = &routing {
+        settings.validate_outbounds(outbounds.as_deref().unwrap_or_default())?;
+    }
     let (sinks, _outbound_tags, mut handles, first_tag) =
         build_outbound_sinks(outbounds, dns.clone(), stats.clone()).await?;
 
     // Phase 4: 构建 router
-    let router = build_router(routing, first_tag, dns.clone()).await?;
+    let mut router = match routing {
+        Some(settings) => settings.build_router(dns.clone())?,
+        None => Router::new(),
+    };
+    if let Some(tag) = first_tag {
+        router.set_default(tag).await;
+    }
+    router.start_checks(&sinks);
+    let router = Arc::new(tokio::sync::RwLock::new(Arc::new(router)));
 
     let initial_token = if inbounds.as_ref().is_some_and(|items| {
         items
@@ -202,21 +213,13 @@ async fn build_outbound_sinks(
     let mut sinks_builder: HashMap<String, Arc<ConnectionSink>> = HashMap::new();
     let mut handles = vec![];
     let mut first_tag = None;
-    let mut proxy_counter = 1;
+    let mut proxy_counter = 0;
     let mut outbound_tags: Vec<String> = Vec::new();
 
     if let Some(outbounds) = outbounds {
         log::info!("Building {} outbound(s)", outbounds.len());
         for ob_set in outbounds {
-            let tag = ob_set.tag.clone().unwrap_or_else(|| match &ob_set.settings {
-                Some(proxy::OutboundSettings::Freedom(_)) | None => "freedom".to_string(),
-                Some(proxy::OutboundSettings::Black) => "black".to_string(),
-                _ => {
-                    let t = format!("proxy-{}", proxy_counter);
-                    proxy_counter += 1;
-                    t
-                }
-            });
+            let tag = ob_set.resolved_tag(&mut proxy_counter);
 
             log::info!("[{}] Building outbound sink", tag);
             if first_tag.is_none() {
@@ -262,37 +265,11 @@ async fn build_outbound_sinks(
     Ok((sinks, outbound_tags, handles, first_tag))
 }
 
-/// Phase 4: 构建 router
-async fn build_router(
-    routing: Option<RoutingSettings>,
-    first_tag: Option<String>,
-    dns: Arc<DnsResolver>,
-) -> io::Result<Arc<tokio::sync::RwLock<Router>>> {
-    let router = match routing {
-        Some(rs) => {
-            let router = rs.build_router(dns)?;
-            if let Some(tag) = first_tag {
-                router.set_default(tag).await;
-            }
-            tokio::sync::RwLock::new(router)
-        }
-        None => {
-            let router = Router::new();
-            if let Some(tag) = first_tag {
-                router.set_default(tag).await;
-            }
-            tokio::sync::RwLock::new(router)
-        }
-    };
-
-    Ok(Arc::new(router))
-}
-
 /// Phase 5: 启动 inbound 服务
 async fn start_inbounds(
     inbounds: Vec<app::InboundSettings>,
     sinks: Arc<HashMap<String, Arc<ConnectionSink>>>,
-    router: Arc<tokio::sync::RwLock<Router>>,
+    router: SharedRouter,
     stats: stats::SharedStats,
     dns: Arc<DnsResolver>,
     management: proxy::api::ManagementState,
@@ -356,28 +333,35 @@ async fn start_inbounds(
 async fn handle_proxy_stream(
     mut proxy_stream: crate::proxy::ProxyStream,
     sinks: Arc<HashMap<String, Arc<ConnectionSink>>>,
-    router: Arc<tokio::sync::RwLock<Router>>,
+    router: SharedRouter,
     stats: stats::SharedStats,
     forwarder: Arc<StreamForwarder>,
 ) {
-    // Perform routing
-    let routing_result = router.read().await.route(&proxy_stream).await;
+    // Keep routing and group selection on the same snapshot, without locking across DNS.
+    let snapshot = router.read().await.clone();
+    let routing_result = snapshot.route(&proxy_stream).await;
 
-    if let Some(result) = routing_result {
-        log::info!(
-            "{} to {} [{} -> {}]",
-            proxy_stream.metadata.src,
-            proxy_stream.metadata.dst,
-            proxy_stream.metadata.inbound_tag,
-            result.primary_tag
-        );
-
+    if let Some(target) = routing_result {
+        let group = snapshot.groups.get(&target).cloned();
+        drop(snapshot);
         let dst = proxy_stream.metadata.dst.clone();
         let mut last_error = io::Error::new(io::ErrorKind::NotFound, "no usable outbound");
 
-        let tags_to_try = std::iter::once(&result.primary_tag).chain(result.fallback_tags.iter());
-
-        for tag in tags_to_try {
+        let mut tried = Vec::new();
+        loop {
+            let lease = group.as_ref().and_then(|g| g.select(&tried));
+            let tag = match &lease {
+                Some(lease) => lease.tag(),
+                None if group.is_some() => break,
+                None => target.as_str(),
+            };
+            log::info!(
+                "{} to {} [{} -> {}]",
+                proxy_stream.metadata.src,
+                dst,
+                proxy_stream.metadata.inbound_tag,
+                tag
+            );
             if let Some(sink) = sinks.get(tag) {
                 match sink.as_ref() {
                     app::ConnectionSink::Proxy(proxy_sink) => {
@@ -386,6 +370,9 @@ async fn handle_proxy_stream(
                             .await
                         {
                             Ok(connected) => {
+                                if let Some(lease) = &lease {
+                                    lease.success();
+                                }
                                 if let Err(error) = proxy_stream.confirm_connected().await {
                                     log::warn!("CONNECT response to {} failed: {error}", proxy_stream.metadata.src);
                                     return;
@@ -402,7 +389,11 @@ async fn handle_proxy_stream(
                             Err(error) => {
                                 log::warn!("connect to {dst} via {tag} failed: {error}");
                                 last_error = error;
-                                continue;
+                                if let Some(lease) = &lease {
+                                    lease.failure();
+                                    tried.push(tag.to_owned());
+                                    continue;
+                                }
                             }
                         }
                     }
@@ -418,6 +409,7 @@ async fn handle_proxy_stream(
                     }
                 }
             }
+            break;
         }
         if let Err(error) = proxy_stream.reject_connection(&last_error).await {
             log::debug!("failed to send CONNECT rejection: {error}");
@@ -515,6 +507,15 @@ mod tests {
         sinks: HashMap<String, Arc<ConnectionSink>>,
         payload: &[u8],
     ) -> Vec<u8> {
+        connect_with_stats(router, sinks, payload, stats::create_shared_stats()).await
+    }
+
+    async fn connect_with_stats(
+        router: Router,
+        sinks: HashMap<String, Arc<ConnectionSink>>,
+        payload: &[u8],
+        stats: stats::SharedStats,
+    ) -> Vec<u8> {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
         let (inbound, peer) = listener.accept().await.unwrap();
@@ -532,8 +533,8 @@ mod tests {
             handle_proxy_stream(
                 stream,
                 Arc::new(sinks),
-                Arc::new(tokio::sync::RwLock::new(router)),
-                stats::create_shared_stats(),
+                Arc::new(tokio::sync::RwLock::new(Arc::new(router))),
+                stats,
                 Arc::new(StreamForwarder::new()),
             ),
             client.read_to_end(&mut response),
@@ -543,45 +544,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_connect_proxy_fallback_sends_one_success() {
+    async fn group_only_retries_members_and_counts_the_real_outbound() {
         timeout(Duration::from_secs(5), async {
-            let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let sinks = HashMap::from([
-                ("primary".into(), socks_sink(&primary)),
-                ("fallback".into(), socks_sink(&fallback)),
-            ]);
-            let mut router = Router::new();
-            router.set_default("primary").await;
-            router.set_fallback(vec!["fallback".into()]);
-            let (response, (), ()) = tokio::join!(
-                pending_connect_response(router, sinks, b"ping"),
-                socks_reply(primary, false),
-                socks_reply(fallback, true),
-            );
-            assert_eq!(response, b"HTTP/1.1 200 Connection Established\r\n\r\npong");
+            for (all_open, success) in [(false, true), (false, false), (true, false)] {
+                let settings: RoutingSettings = serde_json::from_value(serde_json::json!({
+                    "domainStrategy":"AsIs", "rules":[{"ip":["127.0.0.1"],"balancerTag":"auto"}],
+                    "balancers":[{"tag":"auto","outboundTags":["a","b"],"loadBalancer":"adaptive",
+                        "healthCheck":{"failureThreshold":1}}]
+                }))
+                .unwrap();
+                let router = settings.build_router(Arc::new(DnsResolver)).unwrap();
+                router.set_default("outside").await;
+                let group = router.groups["auto"].clone();
+                let a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let outside = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let sinks = HashMap::from([
+                    ("a".into(), socks_sink(&a)),
+                    ("b".into(), socks_sink(&b)),
+                    ("outside".into(), socks_sink(&outside)),
+                ]);
+                let stats = stats::create_shared_stats();
+                let counters = stats.write().await.register_outbound("b");
+                if all_open {
+                    group.probe("a", None);
+                    group.probe("b", None);
+                }
+                let payload: &[u8] = if success { b"ping" } else { b"" };
+                let (response, ()) = tokio::join!(connect_with_stats(router, sinks, payload, stats), async {
+                    if !all_open {
+                        socks_reply(a, false).await;
+                        socks_reply(b, success).await;
+                    }
+                });
+                assert!(group.select(&["b".into()]).is_none());
+                if success {
+                    assert_eq!(response, b"HTTP/1.1 200 Connection Established\r\n\r\npong");
+                    assert_eq!((counters.uplink(), counters.downlink()), (4, 4));
+                } else {
+                    assert!(group.select(&[]).is_none());
+                    assert!(response.starts_with(b"HTTP/1.1 502 Bad Gateway"));
+                }
+            }
         })
         .await
         .unwrap();
     }
 
     #[tokio::test]
-    async fn pending_connect_all_proxies_fail_sends_bad_gateway() {
+    async fn adaptive_probe_is_immediate_and_cancelled_with_router() {
+        timeout(Duration::from_secs(5), async {
+            let config: RoutingSettings = serde_yaml::from_str("domainStrategy: AsIs\nbalancers:\n  - tag: auto\n    outboundTags: [a]\n    loadBalancer: adaptive\n    healthCheck: {url: 'http://example.org/path', timeout: 1m}").unwrap();
+            let mut router = config.build_router(Arc::new(DnsResolver)).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            router.start_checks(&HashMap::from([("a".into(), socks_sink(&listener))]));
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let processor = Socks5Processor::new(None);
+            processor.handshake(&mut stream).await.unwrap();
+            let (_, dst) = processor.get_request(&mut stream).await.unwrap();
+            assert_eq!(dst.to_string(), "example.org:80");
+            processor.send_reply(&mut stream, crate::common::socks::Reply::Succeeded, &dst).await.unwrap();
+            let mut req = Vec::new();
+            while !req.ends_with(b"\r\n\r\n") {
+                req.push(stream.read_u8().await.unwrap());
+            }
+            assert!(req.starts_with(b"HEAD /path HTTP/1.1\r\n"));
+            let _held = router.groups["auto"].select(&[]).unwrap();
+            drop(router);
+            assert_eq!(stream.read(&mut [0]).await.unwrap(), 0);
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fixed_outbound_failure_sends_bad_gateway() {
         timeout(Duration::from_secs(5), async {
             let primary = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let fallback = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let sinks = HashMap::from([
-                ("primary".into(), socks_sink(&primary)),
-                ("fallback".into(), socks_sink(&fallback)),
-            ]);
-            let mut router = Router::new();
+            let sinks = HashMap::from([("primary".into(), socks_sink(&primary))]);
+            let router = Router::new();
             router.set_default("primary").await;
-            router.set_fallback(vec!["fallback".into()]);
-            let (response, (), ()) = tokio::join!(
-                pending_connect_response(router, sinks, b""),
-                socks_reply(primary, false),
-                socks_reply(fallback, false),
-            );
+            let (response, ()) =
+                tokio::join!(pending_connect_response(router, sinks, b""), socks_reply(primary, false));
             assert_eq!(
                 response,
                 b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
