@@ -164,6 +164,8 @@ impl RoutingSettings {
             let group = config.build(&mut checks)?;
             groups.insert(config.tag.clone(), group);
         }
+        let mut targets = Vec::new();
+        let mut first_ip = None;
         let mut inbound_rules = Vec::new();
         let mut port_rules = Vec::new();
 
@@ -175,12 +177,14 @@ impl RoutingSettings {
                     (None, Some(tag)) => return Err(io::Error::other(format!("unknown balancer: {tag}"))),
                     _ => return Err(io::Error::other("rule requires exactly one of outboundTag or balancerTag")),
                 };
+                let index = u32::try_from(targets.len()).map_err(|_| io::Error::other("too many routing rules"))?;
+                targets.push(target_tag.clone());
                 let has_conditions = rule.domain.is_some() || rule.ips.is_some() || rule.inbound_tag.is_some();
                 if let Some(port) = &rule.port {
                     if has_conditions {
                         return Err(io::Error::other("port cannot be combined with domain, ip or inboundTag"));
                     }
-                    port_rules.push((port_ranges(port)?, target_tag.clone()));
+                    port_rules.push((port_ranges(port)?, index));
                     continue;
                 }
 
@@ -202,17 +206,18 @@ impl RoutingSettings {
                 }
 
                 if let Some(inbound) = &rule.inbound_tag {
-                    inbound_rules.push((inbound, target_tag));
+                    inbound_rules.push((inbound, index));
                 }
                 if let Some(domains) = &rule.domain {
                     for domain in domains {
-                        add_domain_rule(&mut domain_builder, domain, target_tag)?;
+                        add_domain_rule(&mut domain_builder, domain, index)?;
                     }
                 }
 
                 if let Some(ips) = &rule.ips {
                     for ip in ips {
-                        add_ip_rule(&mut ip_builder, ip, target_tag)?;
+                        first_ip.get_or_insert(index);
+                        add_ip_rule(&mut ip_builder, ip, index)?;
                     }
                 }
             }
@@ -228,42 +233,40 @@ impl RoutingSettings {
         router.groups = groups;
         router.port_rules = port_rules;
         router.checks = checks;
-        for (inbound, tag) in inbound_rules {
-            router.add_inbound_rule(inbound, tag);
+        router.targets = targets;
+        router.first_ip = first_ip;
+        for (inbound, index) in inbound_rules {
+            router.inbound_rules.entry(inbound.clone()).or_insert(index);
         }
 
         Ok(router)
     }
 }
 
-fn add_domain_rule(
-    builder: &mut domain_trie::DomainSuffixTrieBuilder,
-    domain: &str,
-    outbound_tag: &str,
-) -> io::Result<()> {
+fn add_domain_rule(builder: &mut domain_trie::DomainSuffixTrieBuilder, domain: &str, index: u32) -> io::Result<()> {
     let domain = domain.trim();
 
     if let Some(file_path) = domain.strip_prefix("file:") {
-        add_domain_rules_from_file(builder, file_path, outbound_tag)?;
+        add_domain_rules_from_file(builder, file_path, index)?;
     } else {
-        add_domain_rule_entry(builder, domain, outbound_tag);
+        add_domain_rule_entry(builder, domain, index);
     }
 
     Ok(())
 }
 
-fn add_domain_rule_entry(builder: &mut domain_trie::DomainSuffixTrieBuilder, domain: &str, outbound_tag: &str) {
+fn add_domain_rule_entry(builder: &mut domain_trie::DomainSuffixTrieBuilder, domain: &str, index: u32) {
     let domain = domain.trim();
-    builder.insert(domain, outbound_tag);
+    builder.insert_rule(domain, index);
 }
 
-fn add_ip_rule(builder: &mut ip_trie::IpTrieBuilder, ip_rule: &str, outbound_tag: &str) -> io::Result<()> {
+fn add_ip_rule(builder: &mut ip_trie::IpTrieBuilder, ip_rule: &str, index: u32) -> io::Result<()> {
     let ip_rule = ip_rule.trim();
 
     if let Some(file_path) = ip_rule.strip_prefix("file:") {
-        add_ip_rules_from_file(builder, file_path, outbound_tag)?;
+        add_ip_rules_from_file(builder, file_path, index)?;
     } else if let Some(cidr) = parse_ip_rule(ip_rule) {
-        builder.insert(cidr, outbound_tag);
+        builder.insert_rule(cidr, index);
     }
 
     Ok(())
@@ -278,7 +281,7 @@ fn parse_ip_rule(ip_rule: &str) -> Option<IpNet> {
     Some(IpNet::from(ip))
 }
 
-fn add_ip_rules_from_file(builder: &mut ip_trie::IpTrieBuilder, file_path: &str, outbound_tag: &str) -> io::Result<()> {
+fn add_ip_rules_from_file(builder: &mut ip_trie::IpTrieBuilder, file_path: &str, index: u32) -> io::Result<()> {
     for (line_no, line) in read_rule_lines(file_path)?.into_iter().enumerate() {
         let cidr = parse_ip_rule(&line).ok_or_else(|| {
             io::Error::new(
@@ -286,7 +289,7 @@ fn add_ip_rules_from_file(builder: &mut ip_trie::IpTrieBuilder, file_path: &str,
                 format!("invalid ip rule in file '{}', line {}: {}", file_path, line_no + 1, line),
             )
         })?;
-        builder.insert(cidr, outbound_tag);
+        builder.insert_rule(cidr, index);
     }
 
     Ok(())
@@ -295,10 +298,10 @@ fn add_ip_rules_from_file(builder: &mut ip_trie::IpTrieBuilder, file_path: &str,
 fn add_domain_rules_from_file(
     builder: &mut domain_trie::DomainSuffixTrieBuilder,
     file_path: &str,
-    outbound_tag: &str,
+    index: u32,
 ) -> io::Result<()> {
     for line in read_rule_lines(file_path)? {
-        add_domain_rule_entry(builder, &line, outbound_tag);
+        add_domain_rule_entry(builder, &line, index);
     }
 
     Ok(())
@@ -381,13 +384,15 @@ domainStrategy: AsIs
 balancers:
   - {tag: auto, outboundTags: [a, b]}
 rules:
-  - {domain: [example.org], outboundTag: domain}
-  - {ip: [10.0.0.0/8], outboundTag: ip}
+  - {inboundTag: first, outboundTag: first}
   - {port: 22, outboundTag: ssh}
   - {port: "1, 443, 8000-9000, 65535", balancerTag: auto}
   - {port: "8500-9100", outboundTag: second}
   - {port: "80", outboundTag: web}
+  - {domain: [example.org], outboundTag: domain}
+  - {ip: [10.0.0.0/8], outboundTag: ip}
   - {inboundTag: in, outboundTag: inbound}
+  - {inboundTag: in, outboundTag: later}
 "#,
         )
         .unwrap();
@@ -397,7 +402,10 @@ rules:
         let domain = |port| Address::Domain("example.org".into(), port);
         let ip = |port| Address::Inet(([10, 0, 0, 1], port).into());
         for (inbound, dst, expected) in [
-            ("in", domain(443), "inbound"),
+            ("first", domain(443), "first"),
+            ("in", domain(443), "auto"),
+            ("in", domain(1234), "domain"),
+            ("in", src.clone(), "inbound"),
             ("", domain(22), "ssh"),
             ("", ip(80), "web"),
             ("", domain(1), "auto"),
@@ -415,6 +423,79 @@ rules:
                 ProxyStream::new(Protocol::Tcp, src.clone(), dst, TrStream::Tun(Box::new(tokio::io::duplex(1).0)))
                     .with_tag(inbound);
             assert_eq!(router.route(&stream).await.as_deref(), Some(expected));
+        }
+    }
+
+    async fn routed(router: &Router, dst: Address) -> String {
+        let stream = ProxyStream::new(
+            Protocol::Tcp,
+            Address::Inet("127.0.0.1:1234".parse().unwrap()),
+            dst,
+            TrStream::Tun(Box::new(tokio::io::duplex(1).0)),
+        );
+        router.route(&stream).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn file_rules_before_port_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str, contents: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            format!("file:{}", path.display())
+        };
+        let mut config: RoutingSettings = serde_json::from_value(json!({"domainStrategy":"AsIs",
+        "balancers":[{"tag":"proxy-auto","outboundTags":["xh","tj"]}],
+        "rules":[
+            {"domains":[file("ads", "ads.test\nshared.test\n")],"outboundTag":"block"},
+            {"domains":[file("direct", "direct.test\nsub.ads.test\nshared.test\n")],"outboundTag":"free"},
+            {"ips":[file("ips", "10.0.0.0/8\n2001:db8::/32\n")],"outboundTag":"free"},
+            {"port":"1-65535","balancerTag":"proxy-auto"}
+        ]}))
+        .unwrap();
+        let router = config.build_router(Arc::new(DnsResolver)).unwrap();
+        let domain = |name: &str| Address::Domain(name.into(), 443);
+        for (name, tag) in [
+            ("shared.test", "block"),
+            ("sub.ads.test", "block"),
+            ("direct.test", "free"),
+            ("other.test", "proxy-auto"),
+        ] {
+            assert_eq!(routed(&router, domain(name)).await, tag);
+        }
+        let ip = Address::Inet("10.1.2.3:443".parse().unwrap());
+        assert_eq!(routed(&router, ip.clone()).await, "free");
+        config.rules.as_mut().unwrap().reverse();
+        let router = config.build_router(Arc::new(DnsResolver)).unwrap();
+        assert_eq!(routed(&router, domain("shared.test")).await, "proxy-auto");
+        assert_eq!(routed(&router, ip).await, "proxy-auto");
+    }
+
+    #[tokio::test]
+    async fn overlapping_networks_and_dns_strategies() {
+        for (strategy, matched, unmatched) in [
+            ("AsIs", "domain", "port"),
+            ("IPIfNonMatch", "domain", "first"),
+            ("IPOnDemand", "first", "first"),
+        ] {
+            let config: RoutingSettings = serde_json::from_value(json!({"domainStrategy":strategy, "rules":[
+                {"ip":["127.0.0.0/8", "2001:db8::/32"], "outboundTag":"first"},
+                {"ip":["127.0.0.0/8", "127.0.0.1", "2001:db8::1"], "outboundTag":"later"},
+                {"domain":["127.0.0.1"], "outboundTag":"domain"},
+                {"port":443, "outboundTag":"port"}
+            ]}))
+            .unwrap();
+            let router = config.build_router(Arc::new(DnsResolver)).unwrap();
+            for addr in ["127.0.0.1:443", "[2001:db8::1]:443"] {
+                assert_eq!(routed(&router, Address::Inet(addr.parse().unwrap())).await, "first");
+            }
+            for (name, tag) in [
+                ("127.0.0.1", matched),
+                ("127.0.0.2", unmatched),
+                ("invalid\0name", "port"),
+            ] {
+                assert_eq!(routed(&router, Address::Domain(name.into(), 443)).await, tag);
+            }
         }
     }
 
