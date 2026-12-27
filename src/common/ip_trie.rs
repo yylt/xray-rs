@@ -61,13 +61,25 @@ impl IpTrieBuilder {
     pub fn insert(&mut self, cidr: IpNet, tag: &str) {
         let tag_id = self.tags.intern(tag);
 
+        self.insert_id(cidr, tag_id, false);
+    }
+
+    pub(crate) fn insert_rule(&mut self, cidr: IpNet, index: u32) {
+        self.insert_id(cidr, index, true);
+    }
+
+    fn insert_id(&mut self, cidr: IpNet, tag_id: TagId, keep_first: bool) {
         match cidr {
             IpNet::V4(net) => {
                 let prefix_len = net.prefix_len() as usize;
                 let network = u32::from(net.network());
                 let table = &mut self.v4[prefix_len];
                 let was_empty = table.is_empty();
-                table.insert(network, tag_id);
+                if keep_first {
+                    table.entry(network).or_insert(tag_id);
+                } else {
+                    table.insert(network, tag_id);
+                }
                 if was_empty {
                     self.active_v4_prefixes.push(prefix_len as u8);
                 }
@@ -77,7 +89,11 @@ impl IpTrieBuilder {
                 let network = u128::from(net.network());
                 let table = &mut self.v6[prefix_len];
                 let was_empty = table.is_empty();
-                table.insert(network, tag_id);
+                if keep_first {
+                    table.entry(network).or_insert(tag_id);
+                } else {
+                    table.insert(network, tag_id);
+                }
                 if was_empty {
                     self.active_v6_prefixes.push(prefix_len as u8);
                 }
@@ -174,27 +190,36 @@ impl IpTrie {
     }
 
     pub fn lookup(&self, ip: IpAddr) -> Option<&str> {
+        self.lookup_id(ip, false).map(|id| self.tag(id))
+    }
+
+    pub(crate) fn first_rule(&self, ip: IpAddr) -> Option<u32> {
+        self.lookup_id(ip, true)
+    }
+
+    fn lookup_id(&self, ip: IpAddr, ordered: bool) -> Option<TagId> {
+        fn select(mut matches: impl Iterator<Item = TagId>, ordered: bool) -> Option<TagId> {
+            if ordered {
+                matches.min()
+            } else {
+                matches.next()
+            }
+        }
         match ip {
-            IpAddr::V4(v4) => {
-                let bits = u32::from(v4);
-                for prefix in &self.v4.prefixes_desc {
-                    let network = normalize_v4(bits, prefix.prefix_len);
-                    if let Some(&tag) = prefix.networks.get(&network) {
-                        return Some(self.tag(tag));
-                    }
-                }
-                None
-            }
-            IpAddr::V6(v6) => {
-                let bits = u128::from(v6);
-                for prefix in &self.v6.prefixes_desc {
-                    let network = normalize_v6(bits, prefix.prefix_len);
-                    if let Some(&tag) = prefix.networks.get(&network) {
-                        return Some(self.tag(tag));
-                    }
-                }
-                None
-            }
+            IpAddr::V4(v4) => select(
+                self.v4.prefixes_desc.iter().filter_map(|prefix| {
+                    let network = normalize_v4(u32::from(v4), prefix.prefix_len);
+                    prefix.networks.get(&network).copied()
+                }),
+                ordered,
+            ),
+            IpAddr::V6(v6) => select(
+                self.v6.prefixes_desc.iter().filter_map(|prefix| {
+                    let network = normalize_v6(u128::from(v6), prefix.prefix_len);
+                    prefix.networks.get(&network).copied()
+                }),
+                ordered,
+            ),
         }
     }
 

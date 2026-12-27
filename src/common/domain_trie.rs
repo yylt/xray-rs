@@ -51,6 +51,10 @@ impl DomainSuffixTrieBuilder {
         self.items.insert(reversed_bytes, tag_id);
     }
 
+    pub(crate) fn insert_rule(&mut self, domain: &str, index: u32) {
+        self.items.entry(Self::reverse_domain_bytes(domain)).or_insert(index);
+    }
+
     fn intern_tag(&mut self, tag: &str) -> TagId {
         if let Some(&id) = self.tag_to_id.get(tag) {
             return id;
@@ -100,31 +104,17 @@ impl DomainSuffixTrie {
             id_to_tag: Box::new([]),
         }
     }
-    fn lookup_big(&self, domain: &str) -> Option<&str> {
-        // 预处理
-        let domain = domain.trim_matches('.').to_ascii_lowercase();
-        if domain.is_empty() {
-            return None;
-        }
-
-        let rev_labels: Vec<&str> = domain.rsplit('.').collect();
-        let rev_domain = rev_labels.join(".");
-        let rev_bytes = rev_domain.as_bytes();
-
-        let mut last_match = None;
-
-        // 扫描前缀匹配
-        for i in 0..rev_bytes.len() {
-            if i == rev_bytes.len() - 1 || rev_bytes[i + 1] == b'.' {
-                if let Some(id) = self.map.get(&rev_bytes[..=i]) {
-                    last_match = Some(id);
-                }
-            }
-        }
-        last_match.and_then(|id| self.id_to_tag.get(id as usize).map(|s| s.as_ref()))
-    }
 
     pub fn lookup(&self, domain: &str) -> Option<&str> {
+        let id = self.lookup_id(domain, |_, next| next)?;
+        self.id_to_tag.get(id as usize).map(AsRef::as_ref)
+    }
+
+    pub(crate) fn first_rule(&self, domain: &str) -> Option<u32> {
+        self.lookup_id(domain, u32::min)
+    }
+
+    fn lookup_id(&self, domain: &str, select: fn(u32, u32) -> u32) -> Option<u32> {
         let domain = domain.trim_matches('.');
         if domain.is_empty() {
             return None;
@@ -132,12 +122,10 @@ impl DomainSuffixTrie {
 
         // 使用栈分配的小缓冲区（适配常见长度的域名）
         let mut buf = [0u8; 256];
-        let bytes = domain.as_bytes();
-        let len = bytes.len();
-
-        if len > 256 {
-            return self.lookup_big(domain);
-        } // 极长域名降级处理
+        if domain.len() > buf.len() {
+            let reversed = DomainSuffixTrieBuilder::reverse_domain_bytes(&domain.to_ascii_lowercase());
+            return self.match_suffixes(&reversed, select);
+        }
 
         let mut pos = 0;
         for part in domain.rsplit('.') {
@@ -151,18 +139,14 @@ impl DomainSuffixTrie {
             pos = end;
         }
 
-        let search_target = &buf[..pos];
-        let mut last_match = None;
+        self.match_suffixes(&buf[..pos], select)
+    }
 
-        for i in 0..search_target.len() {
-            if i == search_target.len() - 1 || search_target[i + 1] == b'.' {
-                if let Some(id) = self.map.get(&search_target[..=i]) {
-                    last_match = Some(id);
-                }
-            }
-        }
-
-        last_match.and_then(|id| self.id_to_tag.get(id as usize).map(|s| s.as_ref()))
+    fn match_suffixes(&self, bytes: &[u8], select: fn(u32, u32) -> u32) -> Option<u32> {
+        (1..=bytes.len())
+            .filter(|&end| end == bytes.len() || bytes[end] == b'.')
+            .filter_map(|end| self.map.get(&bytes[..end]).map(|id| id as u32))
+            .reduce(select)
     }
 }
 

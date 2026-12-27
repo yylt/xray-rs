@@ -1,6 +1,5 @@
 use ahash::RandomState;
 use std::collections::HashMap;
-use std::net::IpAddr;
 use std::sync::Arc;
 use tokio::sync::RwLock;
 
@@ -25,8 +24,11 @@ pub struct Router {
     domain_strategy: Strategy,
     domain_trie: domain_trie::DomainSuffixTrie,
     ip_trie: ip_trie::IpTrie,
-    inbound_rules: HashMap<String, String, RandomState>,
-    pub(super) port_rules: Vec<(Vec<std::ops::RangeInclusive<u16>>, String)>,
+    overrides: HashMap<String, String, RandomState>,
+    pub(super) targets: Vec<String>,
+    pub(super) first_ip: Option<u32>,
+    pub(super) inbound_rules: HashMap<String, u32, RandomState>,
+    pub(super) port_rules: Vec<(Vec<std::ops::RangeInclusive<u16>>, u32)>,
     state: RwLock<RouterState>,
     dns: Option<Arc<DnsResolver>>,
     pub(crate) groups: HashMap<String, Arc<super::balance::Group>>,
@@ -61,6 +63,9 @@ impl Router {
             domain_strategy: strategy,
             domain_trie,
             ip_trie,
+            overrides: HashMap::default(),
+            targets: Vec::new(),
+            first_ip: None,
             inbound_rules: HashMap::with_hasher(RandomState::new()),
             port_rules: Vec::new(),
             state: RwLock::new(RouterState::new()),
@@ -89,164 +94,76 @@ impl Router {
     }
 
     pub fn add_inbound_rule(&mut self, inbound_tag: &str, outbound_tag: &str) {
-        self.inbound_rules
-            .insert(inbound_tag.to_string(), outbound_tag.to_string());
+        self.overrides.insert(inbound_tag.to_string(), outbound_tag.to_string());
     }
 
-    /// 核心路由：给定 ProxyStream，返回出站或均衡组 tag
-    ///
-    /// 优先级：inbound_tag > 目标端口 > domain_strategy rules > default
+    /// 各索引返回最早命中的配置下标，最小下标决定出站或均衡组。
     pub async fn route(&self, stream: &ProxyStream) -> Option<String> {
-        log::debug!(
-            target: "route::router",
-            "route start: strategy={:?}, inbound_tag={:?}, dst={:?}",
-            self.domain_strategy,
-            stream.metadata.inbound_tag,
-            stream.metadata.dst,
-        );
-
-        if !stream.metadata.inbound_tag.is_empty() {
-            if let Some(tag) = self.inbound_rules.get(&stream.metadata.inbound_tag) {
-                log::debug!(
-                    target: "route::router",
-                    "route matched inbound rule: inbound_tag={:?}, outbound_tag={:?}",
-                    stream.metadata.inbound_tag,
-                    tag,
-                );
-                return Some(tag.to_owned());
-            }
-        }
-
-        let port = stream.metadata.dst.port();
-        for (ranges, tag) in &self.port_rules {
-            if ranges.iter().any(|range| range.contains(&port)) {
-                log::debug!(target: "route::router", "route matched port={port}, tag={tag}");
+        let inbound = &stream.metadata.inbound_tag;
+        let dst = &stream.metadata.dst;
+        let mut best = None;
+        if !inbound.is_empty() {
+            if let Some(tag) = self.overrides.get(inbound) {
                 return Some(tag.clone());
             }
+            best = self.inbound_rules.get(inbound).copied();
+        }
+        let port = dst.port();
+        for (ranges, index) in &self.port_rules {
+            let index = *index;
+            if best.is_some_and(|id| id <= index) {
+                break;
+            }
+            if ranges.iter().any(|range| range.contains(&port)) {
+                best = Some(index);
+                break;
+            }
         }
 
-        match self.domain_strategy {
-            Strategy::AsIs => {
-                if let Address::Domain(domain, _) = &stream.metadata.dst {
+        // Directly supplied tries contain tag IDs rather than configuration indices.
+        let supplied = self.targets.is_empty();
+        let ip = match dst {
+            Address::Inet(addr) => Some(addr.ip()),
+            Address::Domain(domain, _) => {
+                if supplied {
                     if let Some(tag) = self.domain_trie.lookup(domain) {
-                        log::debug!(
-                            target: "route::router",
-                            "route AsIs: domain trie matched domain={:?}, tag={:?}",
-                            domain,
-                            tag,
-                        );
-                        return Some(tag.to_owned());
-                    }
-                    log::debug!(
-                        target: "route::router",
-                        "route AsIs: domain trie no match for domain={:?}",
-                        domain,
-                    );
-                }
-                if let Address::Inet(s) = &stream.metadata.dst {
-                    if let Some(tag) = self.ip_trie.lookup(s.ip()) {
-                        log::debug!(
-                            target: "route::router",
-                            "route AsIs: ip trie matched ip={:?}, tag={:?}",
-                            s.ip(),
-                            tag,
-                        );
                         return Some(tag.to_owned());
                     }
                 }
-            }
-            Strategy::IPIfNonMatch => {
-                if let Address::Domain(domain, _) = &stream.metadata.dst {
-                    if let Some(tag) = self.domain_trie.lookup(domain) {
-                        log::debug!(
-                            target: "route::router",
-                            "route IPIfNonMatch: domain trie matched domain={:?}, tag={:?}",
-                            domain,
-                            tag,
-                        );
-                        return Some(tag.to_owned());
-                    }
-                    log::debug!(
-                        target: "route::router",
-                        "route IPIfNonMatch: domain trie no match for domain={:?}",
-                        domain,
-                    );
-                    if let Some(dns) = &self.dns {
-                        if let Ok(ips) = dns.resolve(domain).await {
-                            if let Some(ip) = ips.first() {
-                                if let Some(tag) = self.ip_trie.lookup(*ip) {
-                                    log::debug!(
-                                        target: "route::router",
-                                        "route IPIfNonMatch: ip trie matched resolved ip={:?}, tag={:?}",
-                                        ip,
-                                        tag,
-                                    );
-                                    return Some(tag.to_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-                if let Address::Inet(s) = &stream.metadata.dst {
-                    if let Some(tag) = self.ip_trie.lookup(s.ip()) {
-                        log::debug!(
-                            target: "route::router",
-                            "route IPIfNonMatch: ip trie matched ip={:?}, tag={:?}",
-                            s.ip(),
-                            tag,
-                        );
-                        return Some(tag.to_owned());
-                    }
-                }
-            }
-            Strategy::IPOnDemand => {
-                let ip_opt: Option<IpAddr> = match &stream.metadata.dst {
-                    Address::Inet(s) => Some(s.ip()),
-                    Address::Domain(domain, _) => {
-                        if let Some(dns) = &self.dns {
-                            dns.resolve(domain).await.ok().and_then(|ips| ips.first().copied())
-                        } else {
-                            None
-                        }
-                    }
-                    Address::Unix(_) => None,
+                let matched = self.domain_trie.first_rule(domain);
+                best = best.into_iter().chain(matched).min();
+                let resolve = match self.domain_strategy {
+                    Strategy::AsIs => false,
+                    Strategy::IPIfNonMatch => matched.is_none(),
+                    Strategy::IPOnDemand => true,
                 };
-
-                if let Address::Domain(domain, _) = &stream.metadata.dst {
-                    if let Some(tag) = self.domain_trie.lookup(domain) {
-                        log::debug!(
-                            target: "route::router",
-                            "route IPOnDemand: domain trie matched domain={:?}, tag={:?}",
-                            domain,
-                            tag,
-                        );
-                        return Some(tag.to_owned());
-                    }
-                }
-
-                if let Some(ip) = ip_opt {
-                    if let Some(tag) = self.ip_trie.lookup(ip) {
-                        log::debug!(
-                            target: "route::router",
-                            "route IPOnDemand: ip trie matched ip={:?}, tag={:?}",
-                            ip,
-                            tag,
-                        );
-                        return Some(tag.to_owned());
-                    }
+                let can_win = if supplied {
+                    !self.ip_trie.is_empty()
+                } else {
+                    self.first_ip.is_some_and(|first| best.is_none_or(|id| first < id))
+                };
+                if let Some(dns) = self.dns.as_ref().filter(|_| resolve && can_win) {
+                    dns.resolve(domain).await.ok().and_then(|ips| ips.first().copied())
+                } else {
+                    None
                 }
             }
+            Address::Unix(_) => None,
+        };
+        if let Some(ip) = ip {
+            if supplied {
+                if let Some(tag) = self.ip_trie.lookup(ip) {
+                    return Some(tag.to_owned());
+                }
+            } else {
+                best = best.into_iter().chain(self.ip_trie.first_rule(ip)).min();
+            }
         }
-
-        if let Some(tag) = self.get_default().await {
-            log::debug!(
-                target: "route::router",
-                "route fallback to default tag={:?}",
-                tag,
-            );
-            return Some(tag);
+        if let Some(index) = best {
+            let tag = &self.targets[index as usize];
+            log::debug!(target: "route::router", "route dst={dst:?} inbound={inbound:?} rule={index} tag={tag}");
+            return Some(tag.clone());
         }
-        log::debug!(target: "route::router", "route no match and no default");
-        None
+        self.get_default().await
     }
 }
